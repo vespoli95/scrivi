@@ -8,7 +8,7 @@ use scrivi::layout::{
 };
 use scrivi::options::WindowPlatform;
 use scrivi::store::{MemoryDb, CATEGORY_EMOJIS};
-use scrivi::theme::{palette, DEFAULT_THEME, FONT_SIZE_BODY};
+use scrivi::theme::{palette, priority_highlight_colors, DEFAULT_THEME, FONT_SIZE_BODY};
 use scrivi::ui::{
     layout_todo_galley, paint_todo_title, pointer_button, render_multiline_submit_entry,
     todo_checkbox, ScriviApp, MULTILINE_TEXTBOX_MARGIN, SINGLELINE_TEXTBOX_MARGIN,
@@ -1226,10 +1226,16 @@ fn test_layout_stays_within_window_right_edge() {
                     row.delete_rect.left()
                 );
                 assert!(
-                    row.title_rect.right() < row.edit_rect.left(),
-                    "{label} @ {width} cat {cat_id} todo {todo_id}: title_rect {} overlaps edit_rect {}",
-                    row.title_rect.right(),
+                    row.priority_rect.right() < row.edit_rect.left(),
+                    "{label} @ {width} cat {cat_id} todo {todo_id}: priority_rect {} overlaps edit_rect {}",
+                    row.priority_rect.right(),
                     row.edit_rect.left()
+                );
+                assert!(
+                    row.title_rect.right() < row.priority_rect.left(),
+                    "{label} @ {width} cat {cat_id} todo {todo_id}: title_rect {} overlaps priority_rect {}",
+                    row.title_rect.right(),
+                    row.priority_rect.left()
                 );
             }
         }
@@ -2078,4 +2084,151 @@ fn test_textbox_padding_and_font_size() {
         title_metrics.required_height,
         expected_galley_h + 8.0
     );
+}
+
+#[test]
+fn test_todo_priority_highlight_toggle_and_persistence() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("todos.sqlite");
+    let mut db = MemoryDb::open(&db_path).unwrap();
+    let life_id = db.add_category("Life").unwrap();
+    let parent_id = db.add_in_category("Parent task", life_id).unwrap();
+    let child_id = db.add_in_category("Child task", life_id).unwrap();
+    db.move_todo_to(child_id, life_id, Some(parent_id), 0)
+        .unwrap();
+
+    let mut app = ScriviApp::new(
+        db,
+        Box::new(MockPlatform {
+            state: Rc::new(RefCell::new(MockPlatformState::default())),
+        }),
+        None,
+    );
+    let mut h = TestHarness::new(760.0, 600.0);
+    pump_unpinned(&mut h, &mut app);
+
+    let row_by_id = |app: &ScriviApp, id: i64| {
+        app.snapshot().category_panels[&life_id]
+            .todo_rows
+            .iter()
+            .find(|(todo_id, _)| *todo_id == id)
+            .unwrap()
+            .1
+            .clone()
+    };
+
+    // By default, items have no highlight
+    let parent_row = row_by_id(&app, parent_id);
+    let child_row = row_by_id(&app, child_id);
+    assert!(!parent_row.high_priority);
+    assert_eq!(parent_row.highlight_fill, None);
+    assert!(!child_row.high_priority);
+    assert_eq!(child_row.highlight_fill, None);
+    assert!(parent_row.priority_rect.right() < parent_row.edit_rect.left());
+
+    // Hovering the priority button shows pointing-hand cursor
+    h.hover(&mut app, parent_row.priority_rect.center());
+    assert_eq!(app.last_cursor_icon(), CursorIcon::PointingHand);
+
+    // Clicking toggles highlight on for parent without affecting child
+    h.click(&mut app, parent_row.priority_rect.center());
+    let parent_row = row_by_id(&app, parent_id);
+    let child_row = row_by_id(&app, child_id);
+    assert!(app.db().unwrap().todo(parent_id).unwrap().high_priority);
+    assert!(!app.db().unwrap().todo(child_id).unwrap().high_priority);
+    assert!(parent_row.high_priority);
+    assert_eq!(
+        parent_row.highlight_fill,
+        Some(priority_highlight_colors(DEFAULT_THEME).fill)
+    );
+    assert!(!child_row.high_priority);
+    assert_eq!(child_row.highlight_fill, None);
+
+    // Works independently on nested sub-item too
+    h.click(&mut app, child_row.priority_rect.center());
+    let child_row = row_by_id(&app, child_id);
+    assert!(app.db().unwrap().todo(child_id).unwrap().high_priority);
+    assert!(child_row.high_priority);
+    assert_eq!(
+        child_row.highlight_fill,
+        Some(priority_highlight_colors(DEFAULT_THEME).fill)
+    );
+
+    // Reopening from disk preserves highlight state
+    drop(app);
+    let reopened = MemoryDb::open(&db_path).unwrap();
+    assert!(reopened.todo(parent_id).unwrap().high_priority);
+    assert!(reopened.todo(child_id).unwrap().high_priority);
+    let mut app = ScriviApp::new(
+        reopened,
+        Box::new(MockPlatform {
+            state: Rc::new(RefCell::new(MockPlatformState::default())),
+        }),
+        None,
+    );
+    let mut h2 = TestHarness::new(760.0, 600.0);
+    h2.pump(&mut app);
+
+    // Works in pinned mode as well
+    assert!(app.is_pinned());
+    let pinned_parent = row_by_id(&app, parent_id);
+    assert!(pinned_parent.high_priority);
+    assert_eq!(
+        pinned_parent.highlight_fill,
+        Some(priority_highlight_colors(DEFAULT_THEME).fill)
+    );
+    h2.click(&mut app, pinned_parent.priority_rect.center());
+    assert!(!app.db().unwrap().todo(parent_id).unwrap().high_priority);
+    let pinned_parent = row_by_id(&app, parent_id);
+    assert!(!pinned_parent.high_priority);
+    assert_eq!(pinned_parent.highlight_fill, None);
+
+    // Unpin and switch app theme to Light -> highlight_fill updates to Light pastel red
+    pump_unpinned(&mut h2, &mut app);
+    let settings_rect = app.snapshot().settings_rect.unwrap();
+    h2.click(&mut app, settings_rect.center());
+    let combo_rect = app.snapshot().modal_theme_combo_rect.unwrap();
+    h2.click(&mut app, combo_rect.center());
+    let light_rect = app
+        .snapshot()
+        .modal_theme_items
+        .iter()
+        .find(|(t, _)| t == "Light")
+        .unwrap()
+        .1;
+    h2.click(&mut app, light_rect.center());
+    let close_rect = find_modal_button(&app, "Close");
+    h2.click(&mut app, close_rect.center());
+
+    let child_row = row_by_id(&app, child_id);
+    assert_eq!(
+        child_row.highlight_fill,
+        Some(priority_highlight_colors("Light").fill)
+    );
+
+    // SQLite trigger blocking UPDATE OF high_priority surfaces Error modal and preserves state
+    app.db()
+        .unwrap()
+        .exec_sql_for_test(
+            "CREATE TRIGGER prevent_priority_ui BEFORE UPDATE OF high_priority ON todos
+             BEGIN SELECT RAISE(ABORT, 'priority update blocked'); END;",
+        )
+        .unwrap();
+    h2.click(&mut app, child_row.priority_rect.center());
+    assert_eq!(app.active_modal_title(), Some("Error"));
+    assert!(app.db().unwrap().todo(child_id).unwrap().high_priority);
+    let ok_rect = find_modal_button(&app, "OK");
+    h2.click(&mut app, ok_rect.center());
+    app.db()
+        .unwrap()
+        .exec_sql_for_test("DROP TRIGGER prevent_priority_ui;")
+        .unwrap();
+
+    // Toggling child off restores no highlight
+    let child_row = row_by_id(&app, child_id);
+    h2.click(&mut app, child_row.priority_rect.center());
+    let child_row = row_by_id(&app, child_id);
+    assert!(!app.db().unwrap().todo(child_id).unwrap().high_priority);
+    assert!(!child_row.high_priority);
+    assert_eq!(child_row.highlight_fill, None);
 }

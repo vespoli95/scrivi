@@ -35,6 +35,7 @@ pub struct Todo {
     /// Parent todo this item is nested under (max nesting depth = 1). Positions are
     /// ordered among siblings sharing the same `(category_id, parent_id)`.
     pub parent_id: Option<i64>,
+    pub high_priority: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -167,6 +168,7 @@ impl MemoryDb {
         self.migrate_appearance_and_order()?;
         self.migrate_subcategories()?;
         self.migrate_category_height()?;
+        self.migrate_todo_priority()?;
         self.recover_uncategorized()?;
         self.load_categories()?;
 
@@ -181,12 +183,13 @@ impl MemoryDb {
 
             let mut stmt = conn
                 .prepare(
-                    "SELECT id, title, done, COALESCE(category_id, 0), position, parent_id FROM todos",
+                    "SELECT id, title, done, COALESCE(category_id, 0), position, parent_id, high_priority FROM todos",
                 )
                 .map_err(|e| StoreError::Storage(format!("load todos: {e}")))?;
             let rows = stmt
                 .query_map([], |row| {
                     let done_int: i64 = row.get(2)?;
+                    let high_priority_int: i64 = row.get(6)?;
                     Ok(Todo {
                         id: row.get(0)?,
                         title: row.get(1)?,
@@ -194,6 +197,7 @@ impl MemoryDb {
                         category_id: row.get(3)?,
                         position: row.get(4)?,
                         parent_id: row.get(5)?,
+                        high_priority: high_priority_int != 0,
                     })
                 })
                 .map_err(|e| StoreError::Storage(format!("load todos: {e}")))?;
@@ -308,6 +312,17 @@ impl MemoryDb {
         if !Self::table_has_column(conn, "categories", "height")? {
             conn.execute_batch("ALTER TABLE categories ADD COLUMN height INTEGER")
                 .map_err(|e| StoreError::Storage(format!("migrate category height: {e}")))?;
+        }
+        Ok(())
+    }
+
+    fn migrate_todo_priority(&self) -> Result<(), StoreError> {
+        let conn = self.conn()?;
+        if !Self::table_has_column(conn, "todos", "high_priority")? {
+            conn.execute_batch(
+                "ALTER TABLE todos ADD COLUMN high_priority INTEGER NOT NULL DEFAULT 0 CHECK (high_priority IN (0, 1))",
+            )
+            .map_err(|e| StoreError::Storage(format!("migrate todo priority: {e}")))?;
         }
         Ok(())
     }
@@ -453,6 +468,7 @@ impl MemoryDb {
                 category_id,
                 position,
                 parent_id: None,
+                high_priority: false,
             },
         );
         Ok(id)
@@ -891,6 +907,23 @@ impl MemoryDb {
         Ok(())
     }
 
+    /// Sets per-item high priority highlighting without cascading to parents or sub-items.
+    pub fn set_high_priority(&mut self, id: i64, high_priority: bool) -> Result<(), StoreError> {
+        if !self.todos.contains_key(&id) {
+            return Err(StoreError::TodoNotFound);
+        }
+        self.conn()?
+            .execute(
+                "UPDATE todos SET high_priority = ?1 WHERE id = ?2",
+                params![high_priority, id],
+            )
+            .map_err(|e| StoreError::Storage(format!("save todo priority: {e}")))?;
+        if let Some(item) = self.todos.get_mut(&id) {
+            item.high_priority = high_priority;
+        }
+        Ok(())
+    }
+
     /// Deletes a todo. Deleting a sub-category also deletes the todos nested under it.
     pub fn delete(&mut self, id: i64) -> Result<(), StoreError> {
         let Some(old_parent) = self.todos.get(&id).map(|t| t.parent_id) else {
@@ -1197,6 +1230,7 @@ mod tests {
                 category_id: 1,
                 position: 1,
                 parent_id: None,
+                high_priority: false,
             }]
         );
         db.set_category_icon(1, "💼").unwrap();
@@ -1268,6 +1302,7 @@ mod tests {
                 category_id: groups[0].id,
                 position: 1,
                 parent_id: None,
+                high_priority: false,
             },
             Todo {
                 id: 2,
@@ -1276,6 +1311,7 @@ mod tests {
                 category_id: groups[0].id,
                 position: 2,
                 parent_id: None,
+                high_priority: false,
             },
         ];
         assert_eq!(db.list(), expected);
@@ -1688,6 +1724,94 @@ mod tests {
             .unwrap();
         db.set_category_height(id, None).unwrap();
         check_persisted(&db, None);
+        db.close().unwrap();
+    }
+
+    #[test]
+    fn test_todo_priority_persists_and_preserves_cache_on_failure() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("todos.sqlite");
+
+        // Legacy database without high_priority column migrates cleanly with default false
+        let legacy = Connection::open(&path).unwrap();
+        legacy
+            .execute_batch(
+                "PRAGMA foreign_keys = ON;
+                 CREATE TABLE categories (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL COLLATE NOCASE UNIQUE, icon TEXT NOT NULL DEFAULT '');
+                 CREATE TABLE todos (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0 CHECK (done IN (0, 1)), category_id INTEGER REFERENCES categories(id));
+                 INSERT INTO categories (id, name) VALUES (1, 'Life');
+                 INSERT INTO todos (id, title, done, category_id) VALUES (1, 'Legacy task', 0, 1);",
+            )
+            .unwrap();
+        legacy.close().unwrap();
+
+        let mut db = MemoryDb::open(&path).unwrap();
+        let life = db.list_categories()[0].id;
+        let legacy_id = 1;
+        assert!(!db.todo(legacy_id).unwrap().high_priority);
+
+        let work = db.add_category("Work").unwrap();
+        let parent_id = db.add_in_category("Parent", life).unwrap();
+        let child_id = db.add_in_category("Child", life).unwrap();
+        assert!(!db.todo(parent_id).unwrap().high_priority);
+        assert!(!db.todo(child_id).unwrap().high_priority);
+
+        db.move_todo_to(child_id, life, Some(parent_id), 0).unwrap();
+
+        // Toggling parent or child priority is strictly per-item
+        db.set_high_priority(parent_id, true).unwrap();
+        assert!(db.todo(parent_id).unwrap().high_priority);
+        assert!(!db.todo(child_id).unwrap().high_priority);
+
+        db.set_high_priority(child_id, true).unwrap();
+        assert!(db.todo(parent_id).unwrap().high_priority);
+        assert!(db.todo(child_id).unwrap().high_priority);
+
+        db.set_high_priority(parent_id, false).unwrap();
+        assert!(!db.todo(parent_id).unwrap().high_priority);
+        assert!(db.todo(child_id).unwrap().high_priority);
+
+        // Reopen from disk confirms persistence
+        let mut reopened = MemoryDb::open(&path).unwrap();
+        assert!(!reopened.todo(parent_id).unwrap().high_priority);
+        assert!(reopened.todo(child_id).unwrap().high_priority);
+        reopened.close().unwrap();
+
+        // Moving, nesting, editing, and completing preserve high_priority
+        db.set_title(child_id, "Child edited").unwrap();
+        db.set_done(child_id, true).unwrap();
+        db.move_todo(child_id, work, 0).unwrap();
+        assert!(db.todo(child_id).unwrap().high_priority);
+        db.move_todo_to(child_id, life, Some(parent_id), 0).unwrap();
+        assert!(db.todo(child_id).unwrap().high_priority);
+
+        // Missing todo ID returns TodoNotFound
+        assert!(matches!(
+            db.set_high_priority(999, true),
+            Err(StoreError::TodoNotFound)
+        ));
+
+        // SQLite trigger failure leaves both memory cache and disk unchanged
+        db.exec_sql_for_test(
+            "CREATE TRIGGER prevent_priority_update BEFORE UPDATE OF high_priority ON todos
+             BEGIN SELECT RAISE(ABORT, 'priority update blocked'); END;",
+        )
+        .unwrap();
+        assert!(db.set_high_priority(child_id, false).is_err());
+        assert!(db.todo(child_id).unwrap().high_priority);
+
+        let mut reopened = MemoryDb::open(&path).unwrap();
+        assert!(reopened.todo(child_id).unwrap().high_priority);
+        reopened.close().unwrap();
+
+        db.exec_sql_for_test("DROP TRIGGER prevent_priority_update;")
+            .unwrap();
+        db.set_high_priority(child_id, false).unwrap();
+        assert!(!db.todo(child_id).unwrap().high_priority);
+
+        let mut reopened = MemoryDb::open(&path).unwrap();
+        assert!(!reopened.todo(child_id).unwrap().high_priority);
+        reopened.close().unwrap();
         db.close().unwrap();
     }
 }

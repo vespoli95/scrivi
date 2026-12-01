@@ -16,8 +16,9 @@ use crate::layout::{
 use crate::options::WindowPlatform;
 use crate::store::{MemoryDb, Todo, CATEGORY_EMOJIS};
 use crate::theme::{
-    apply_egui_theme, category_color, palette, APP_THEMES, CATEGORY_COLORS, DEFAULT_THEME,
-    FONT_SIZE_BODY, FONT_SIZE_BUTTON, FONT_SIZE_HEADING, FONT_SIZE_TITLE,
+    apply_egui_theme, category_color, palette, priority_highlight_colors, APP_THEMES,
+    CATEGORY_COLORS, DEFAULT_THEME, FONT_SIZE_BODY, FONT_SIZE_BUTTON, FONT_SIZE_HEADING,
+    FONT_SIZE_TITLE,
 };
 use crate::updates::{UpdateController, UpdateEvent};
 
@@ -44,12 +45,15 @@ pub struct TodoRowRects {
     pub handle_rect: Rect,
     pub checkbox_rect: Rect,
     pub title_rect: Rect,
+    pub priority_rect: Rect,
     pub edit_rect: Rect,
     pub delete_rect: Rect,
     /// Horizontal indent of the row content (non-zero for nested sub-items).
     pub indent: f32,
     pub has_children: bool,
     pub parent_id: Option<i64>,
+    pub high_priority: bool,
+    pub highlight_fill: Option<Color32>,
 }
 
 #[derive(Clone, Debug)]
@@ -1493,7 +1497,7 @@ impl ScriviApp {
         let btn_side = 26.0;
         let gap = 6.0;
         let left_width = handle_side + gap + check_side;
-        let right_width = btn_side * 2.0 + 4.0;
+        let right_width = btn_side * 3.0 + 8.0;
         let content_width = (row_width - indent).max(1.0);
         let title_width = (content_width - left_width - right_width - 2.0 * gap).max(1.0);
         let inner_pad_x = 4.0;
@@ -1511,14 +1515,28 @@ impl ScriviApp {
 
         let (row_rect, _) = ui.allocate_exact_size(vec2(row_width, row_height), Sense::hover());
         let content_left = row_rect.left() + indent;
+        let highlight_rect = Rect::from_min_max(pos2(content_left, row_rect.top()), row_rect.max);
 
-        if has_children {
-            ui.painter().rect_filled(
-                row_rect,
+        let highlight_fill = if item.high_priority {
+            let highlight = priority_highlight_colors(theme_name);
+            ui.painter().rect(
+                highlight_rect,
                 CornerRadius::same(6),
-                p.foreground.gamma_multiply(0.07),
+                highlight.fill,
+                Stroke::new(1.0_f32, highlight.border),
+                egui::StrokeKind::Inside,
             );
-        }
+            Some(highlight.fill)
+        } else {
+            if has_children {
+                ui.painter().rect_filled(
+                    row_rect,
+                    CornerRadius::same(6),
+                    p.foreground.gamma_multiply(0.07),
+                );
+            }
+            None
+        };
         if indent > 0.0 {
             // Guide line under the parent todo's drag handle, joining nested rows.
             let x = row_rect.left() + handle_side * 0.5;
@@ -1597,6 +1615,64 @@ impl ScriviApp {
             pos2(delete_rect.left() - 4.0 - btn_side, delete_rect.top()),
             vec2(btn_side, btn_side),
         );
+        let priority_rect = Rect::from_min_size(
+            pos2(edit_rect.left() - 4.0 - btn_side, edit_rect.top()),
+            vec2(btn_side, btn_side),
+        );
+
+        let priority_resp = ui
+            .interact(
+                priority_rect,
+                Id::new(("todo_priority", item.id)),
+                Sense::click(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(if item.high_priority {
+                "Remove high priority"
+            } else {
+                "Mark as high priority"
+            });
+        let (priority_bg, priority_fg) = if item.high_priority {
+            let highlight = priority_highlight_colors(theme_name);
+            let bg = if priority_resp.hovered() {
+                Color32::from_rgba_unmultiplied(
+                    highlight.icon.r(),
+                    highlight.icon.g(),
+                    highlight.icon.b(),
+                    44,
+                )
+            } else {
+                Color32::TRANSPARENT
+            };
+            (bg, highlight.icon)
+        } else {
+            let (bg, fg, _) = button_colors(
+                ButtonImportance::Low,
+                priority_resp.hovered(),
+                false,
+                theme_name,
+            );
+            (bg, fg)
+        };
+        ui.painter().rect(
+            priority_rect,
+            CornerRadius::same(6),
+            priority_bg,
+            Stroke::NONE,
+            egui::StrokeKind::Middle,
+        );
+        let priority_icon_side = priority_rect.width().min(priority_rect.height()) * 0.68;
+        let priority_icon_rect = Rect::from_center_size(
+            priority_rect.center(),
+            vec2(priority_icon_side, priority_icon_side),
+        );
+        icons::paint_priority_flag(ui, priority_icon_rect, priority_fg, item.high_priority);
+        if priority_resp.clicked() {
+            actions.push(UiAction::SetTodoPriority {
+                id: item.id,
+                high_priority: !item.high_priority,
+            });
+        }
 
         let edit_resp = icon_button_in_rect(
             ui,
@@ -1640,11 +1716,14 @@ impl ScriviApp {
             handle_rect,
             checkbox_rect,
             title_rect,
+            priority_rect,
             edit_rect,
             delete_rect,
             indent,
             has_children,
             parent_id: item.parent_id,
+            high_priority: item.high_priority,
+            highlight_fill,
         }
     }
 
@@ -1686,6 +1765,14 @@ impl ScriviApp {
                     return;
                 };
                 if let Err(err) = db.set_done(id, done) {
+                    self.push_error(err.to_string());
+                }
+            }
+            UiAction::SetTodoPriority { id, high_priority } => {
+                let Some(db) = self.db.as_mut() else {
+                    return;
+                };
+                if let Err(err) = db.set_high_priority(id, high_priority) {
                     self.push_error(err.to_string());
                 }
             }
@@ -2331,6 +2418,7 @@ impl eframe::App for ScriviApp {
 enum UiAction {
     AddTodo { category_id: i64 },
     SetTodoDone { id: i64, done: bool },
+    SetTodoPriority { id: i64, high_priority: bool },
     DeleteTodo { id: i64 },
     ConfirmDeleteTodoWithChildren { id: i64, name: String, child_count: usize },
     OpenEditTodo { todo: Todo },

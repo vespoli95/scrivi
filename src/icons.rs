@@ -238,6 +238,31 @@ pub fn paint_edit(ui: &Ui, rect: Rect, color: Color32) {
     p.line_segment([shoulder, tip], stroke);
 }
 
+pub fn paint_priority_flag(ui: &Ui, rect: Rect, color: Color32, filled: bool) {
+    let p = ui.painter();
+    let s = rect.width().min(rect.height());
+    let c = rect.center();
+    let pole_x = c.x - s * 0.22;
+    p.line_segment(
+        [pos2(pole_x, c.y - s * 0.32), pos2(pole_x, c.y + s * 0.34)],
+        Stroke::new(1.8_f32, color),
+    );
+    let top = pos2(pole_x, c.y - s * 0.30);
+    let tip = pos2(c.x + s * 0.30, c.y - s * 0.13);
+    let bottom = pos2(pole_x, c.y + s * 0.04);
+    if filled {
+        p.add(egui::Shape::convex_polygon(
+            vec![top, tip, bottom],
+            color,
+            Stroke::NONE,
+        ));
+    } else {
+        let stroke = Stroke::new(1.7_f32, color);
+        p.line_segment([top, tip], stroke);
+        p.line_segment([tip, bottom], stroke);
+    }
+}
+
 pub fn paint_trash(ui: &Ui, rect: Rect, color: Color32) {
     let p = ui.painter();
     let s = rect.width().min(rect.height());

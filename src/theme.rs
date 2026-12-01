@@ -148,6 +148,30 @@ pub fn category_color(name: &str, app_theme: &str) -> Color32 {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PriorityHighlightColors {
+    pub fill: Color32,
+    pub border: Color32,
+    pub icon: Color32,
+}
+
+pub fn priority_highlight_colors(app_theme: &str) -> PriorityHighlightColors {
+    let p = palette(app_theme);
+    if p.light {
+        PriorityHighlightColors {
+            fill: rgb(248, 206, 206),
+            border: rgb(229, 152, 155),
+            icon: rgb(198, 78, 86),
+        }
+    } else {
+        PriorityHighlightColors {
+            fill: rgb(132, 66, 70),
+            border: rgb(196, 118, 122),
+            icon: rgb(244, 154, 158),
+        }
+    }
+}
+
 fn blend_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let mix = |x: u8, y: u8| -> u8 {
         ((x as f32) * (1.0 - t) + (y as f32) * t).round().clamp(0.0, 255.0) as u8
@@ -282,6 +306,11 @@ mod tests {
                     "{name} text on {category} category contrast {ratio:.2} is too low"
                 );
             }
+            let priority_ratio = contrast(p.foreground, priority_highlight_colors(name).fill);
+            assert!(
+                priority_ratio >= 4.5,
+                "{name} text on priority highlight contrast {priority_ratio:.2} is too low"
+            );
         }
     }
 
