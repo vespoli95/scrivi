@@ -1,6 +1,7 @@
 use egui::{pos2, vec2, Pos2, Rect, Vec2};
 
 pub const CELL_MIN_WIDTH: f32 = 340.0;
+pub const CELL_MAX_WIDTH: f32 = 2000.0;
 pub const CELL_MIN_HEIGHT: f32 = 240.0;
 pub const CELL_MAX_HEIGHT: f32 = 2000.0;
 pub const GRID_GAP: f32 = 12.0;
@@ -29,6 +30,12 @@ pub fn compute_category_grid(
     compute_category_grid_with_heights(&vec![None; count], avail_size, cell_min_size, gap)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CategorySizeOverride {
+    pub width: Option<f32>,
+    pub height: Option<f32>,
+}
+
 /// Computes responsive grid positions for category cards while honoring optional per-card
 /// height overrides. Each row advances vertically by the tallest card in that row.
 pub fn compute_category_grid_with_heights(
@@ -37,42 +44,102 @@ pub fn compute_category_grid_with_heights(
     cell_min_size: Vec2,
     gap: f32,
 ) -> CategoryGridLayout {
-    let count = custom_heights.len();
-    let columns = (((avail_size.x + gap) / (cell_min_size.x + gap)).floor() as isize).max(1) as usize;
-    let rows = if count == 0 {
-        1
-    } else {
-        count.div_ceil(columns)
-    };
+    let overrides: Vec<CategorySizeOverride> = custom_heights
+        .iter()
+        .map(|&height| CategorySizeOverride {
+            width: None,
+            height,
+        })
+        .collect();
+    compute_category_grid_with_sizes(&overrides, avail_size, cell_min_size, gap)
+}
+
+/// Computes responsive grid positions for category cards while honoring optional per-card
+/// width and height overrides. Cards pack greedily into rows based on their widths, and
+/// auto-sized cards in a row share the remaining horizontal space.
+pub fn compute_category_grid_with_sizes(
+    overrides: &[CategorySizeOverride],
+    avail_size: Vec2,
+    cell_min_size: Vec2,
+    gap: f32,
+) -> CategoryGridLayout {
+    let count = overrides.len();
+    let avail_width = avail_size.x.max(0.0);
+    let columns = (((avail_width + gap) / (cell_min_size.x + gap)).floor() as isize).max(1) as usize;
+    let max_width = CELL_MAX_WIDTH.max(cell_min_size.x);
+    let max_height = CELL_MAX_HEIGHT.max(cell_min_size.y);
+
+    let resolved_widths: Vec<Option<f32>> = overrides
+        .iter()
+        .map(|ov| match ov.width {
+            Some(custom) if custom.is_finite() => {
+                Some(custom.clamp(cell_min_size.x, max_width).min(avail_width))
+            }
+            _ => None,
+        })
+        .collect();
+
+    let mut row_ranges = Vec::new();
+    let mut row_start = 0;
+    while row_start < count {
+        let mut row_reserved = resolved_widths[row_start].unwrap_or(cell_min_size.x);
+        let mut row_end = row_start + 1;
+        while row_end < count {
+            let reserved_w = resolved_widths[row_end].unwrap_or(cell_min_size.x);
+            if avail_width > 0.0 && row_reserved + gap + reserved_w <= avail_width + 1e-3 {
+                row_reserved += gap + reserved_w;
+                row_end += 1;
+            } else {
+                break;
+            }
+        }
+        row_ranges.push(row_start..row_end);
+        row_start = row_end;
+    }
+
+    let rows = row_ranges.len().max(1);
     let mut default_cell_height = cell_min_size.y;
     if count > 0 {
         let stretched = (avail_size.y - (rows as f32 - 1.0) * gap) / (rows as f32);
         default_cell_height = default_cell_height.max(stretched);
     }
     let min_height = (rows as f32) * cell_min_size.y + (rows as f32 - 1.0) * gap;
-    let max_height = CELL_MAX_HEIGHT.max(cell_min_size.y);
     let mut rects = Vec::with_capacity(count);
     let mut max_bottom = 0.0_f32;
-
-    let mut start = 0;
     let mut y = 0.0_f32;
-    while start < count {
-        let row_count = (count - start).min(columns);
-        let width = ((avail_size.x - (row_count as f32 - 1.0) * gap) / (row_count as f32)).max(0.0);
+
+    for row_range in row_ranges {
+        let row_count = row_range.len();
+        let avail_row_width = (avail_width - (row_count.saturating_sub(1) as f32) * gap).max(0.0);
+        let mut fixed_width_sum = 0.0_f32;
+        let mut auto_count = 0usize;
+        for &w in &resolved_widths[row_range.clone()] {
+            match w {
+                Some(custom) => fixed_width_sum += custom,
+                None => auto_count += 1,
+            }
+        }
+        let auto_width = if auto_count > 0 {
+            ((avail_row_width - fixed_width_sum) / (auto_count as f32)).max(0.0)
+        } else {
+            0.0
+        };
+
+        let mut x = 0.0_f32;
         let mut row_height = 0.0_f32;
-        for col in 0..row_count {
-            let h = match custom_heights[start + col] {
+        for idx in row_range {
+            let w = resolved_widths[idx].unwrap_or(auto_width);
+            let h = match overrides[idx].height {
                 Some(custom) if custom.is_finite() => custom.clamp(cell_min_size.y, max_height),
                 _ => default_cell_height,
             };
             row_height = row_height.max(h);
-            let x = (col as f32) * (width + gap);
-            let rect = Rect::from_min_size(pos2(x, y), vec2(width, h));
+            let rect = Rect::from_min_size(pos2(x, y), vec2(w, h));
             max_bottom = max_bottom.max(rect.bottom());
             rects.push(rect);
+            x += w + gap;
         }
         y += row_height + gap;
-        start += columns;
     }
 
     CategoryGridLayout {
@@ -391,5 +458,158 @@ mod tests {
         assert!((clamped.rects[0].height() - CELL_MIN_HEIGHT).abs() < 0.01);
         assert!((clamped.rects[1].height() - CELL_MAX_HEIGHT).abs() < 0.01);
         assert!((clamped.rects[2].height() - clamped.cell_height).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_category_grid_with_custom_widths_and_sizes() {
+        let min_size = vec2(CELL_MIN_WIDTH, CELL_MIN_HEIGHT);
+        let avail = vec2(1200.0, 600.0);
+
+        // All None overrides match compute_category_grid exactly
+        for count in [0, 1, 2, 3, 4, 5] {
+            assert_eq!(
+                compute_category_grid_with_sizes(
+                    &vec![CategorySizeOverride::default(); count],
+                    avail,
+                    min_size,
+                    GRID_GAP
+                ),
+                compute_category_grid(count, avail, min_size, GRID_GAP)
+            );
+        }
+
+        // Widening card 0 in a 1200px 3-card row gives card 0 its custom width and splits remainder
+        let wide_row = compute_category_grid_with_sizes(
+            &[
+                CategorySizeOverride {
+                    width: Some(480.0),
+                    height: None,
+                },
+                CategorySizeOverride::default(),
+                CategorySizeOverride::default(),
+            ],
+            avail,
+            min_size,
+            GRID_GAP,
+        );
+        assert_eq!(wide_row.rows, 1);
+        assert!((wide_row.rects[0].width() - 480.0).abs() < 0.01);
+        let expected_auto = (1200.0 - 2.0 * GRID_GAP - 480.0) / 2.0;
+        assert!((wide_row.rects[1].width() - expected_auto).abs() < 0.01);
+        assert!((wide_row.rects[2].width() - expected_auto).abs() < 0.01);
+        assert!((wide_row.rects[2].right() - 1200.0).abs() < 0.01);
+
+        // Widening card 0 in a 1200px 3-card row past threshold wraps the 3rd card to row 2
+        let wrapped_3rd = compute_category_grid_with_sizes(
+            &[
+                CategorySizeOverride {
+                    width: Some(600.0),
+                    height: None,
+                },
+                CategorySizeOverride::default(),
+                CategorySizeOverride::default(),
+            ],
+            avail,
+            min_size,
+            GRID_GAP,
+        );
+        assert_eq!(wrapped_3rd.rows, 2);
+        assert!((wrapped_3rd.rects[0].width() - 600.0).abs() < 0.01);
+        assert!((wrapped_3rd.rects[1].width() - (1200.0 - GRID_GAP - 600.0)).abs() < 0.01);
+        assert!((wrapped_3rd.rects[2].top() - (wrapped_3rd.cell_height + GRID_GAP)).abs() < 0.01);
+        assert!((wrapped_3rd.rects[2].width() - 1200.0).abs() < 0.01);
+
+        // Stretching card 0 in 760px 2-card row past 760 - gap - CELL_MIN_WIDTH wraps card 1
+        // while keeping card 0 at its exact custom width
+        let wrapped_2nd = compute_category_grid_with_sizes(
+            &[
+                CategorySizeOverride {
+                    width: Some(500.0),
+                    height: Some(320.0),
+                },
+                CategorySizeOverride::default(),
+            ],
+            vec2(760.0, 600.0),
+            min_size,
+            GRID_GAP,
+        );
+        assert_eq!(wrapped_2nd.rows, 2);
+        assert!((wrapped_2nd.rects[0].width() - 500.0).abs() < 0.01);
+        assert!((wrapped_2nd.rects[0].height() - 320.0).abs() < 0.01);
+        assert!((wrapped_2nd.rects[1].top() - (320.0 + GRID_GAP)).abs() < 0.01);
+        assert!((wrapped_2nd.rects[1].width() - 760.0).abs() < 0.01);
+
+        // Two custom-width cards in the same row honor both widths without overflow;
+        // when their sum + gap exceeds avail_size.x, the second wraps to row 2
+        let two_fit = compute_category_grid_with_sizes(
+            &[
+                CategorySizeOverride {
+                    width: Some(500.0),
+                    height: None,
+                },
+                CategorySizeOverride {
+                    width: Some(520.0),
+                    height: None,
+                },
+            ],
+            avail,
+            min_size,
+            GRID_GAP,
+        );
+        assert_eq!(two_fit.rows, 1);
+        assert!((two_fit.rects[0].width() - 500.0).abs() < 0.01);
+        assert!((two_fit.rects[1].width() - 520.0).abs() < 0.01);
+        assert!((two_fit.rects[1].left() - (500.0 + GRID_GAP)).abs() < 0.01);
+
+        let two_overflow = compute_category_grid_with_sizes(
+            &[
+                CategorySizeOverride {
+                    width: Some(620.0),
+                    height: None,
+                },
+                CategorySizeOverride {
+                    width: Some(620.0),
+                    height: None,
+                },
+            ],
+            avail,
+            min_size,
+            GRID_GAP,
+        );
+        assert_eq!(two_overflow.rows, 2);
+        assert!((two_overflow.rects[0].width() - 620.0).abs() < 0.01);
+        assert!((two_overflow.rects[1].width() - 620.0).abs() < 0.01);
+        assert!(two_overflow.rects[1].top() > two_overflow.rects[0].bottom());
+
+        // Narrow viewport (< CELL_MIN_WIDTH) caps custom widths to avail_size.x
+        let narrow = compute_category_grid_with_sizes(
+            &[CategorySizeOverride {
+                width: Some(500.0),
+                height: None,
+            }],
+            vec2(280.0, 600.0),
+            min_size,
+            GRID_GAP,
+        );
+        assert!((narrow.rects[0].width() - 280.0).abs() < 0.01);
+
+        // Out-of-range and NaN widths clamp or fall back cleanly
+        let clamped = compute_category_grid_with_sizes(
+            &[
+                CategorySizeOverride {
+                    width: Some(120.0),
+                    height: None,
+                },
+                CategorySizeOverride {
+                    width: Some(f32::NAN),
+                    height: None,
+                },
+            ],
+            avail,
+            min_size,
+            GRID_GAP,
+        );
+        assert!((clamped.rects[0].width() - CELL_MIN_WIDTH).abs() < 0.01);
+        assert!((clamped.rects[1].width() - (1200.0 - GRID_GAP - CELL_MIN_WIDTH)).abs() < 0.01);
     }
 }

@@ -4,7 +4,7 @@ use std::rc::Rc;
 use egui::{pos2, vec2, CursorIcon, Event, FontId, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, RawInput, Rect, Vec2};
 use scrivi::layout::{
     compute_category_grid, compute_heading_layout, compute_pinned_category_stack, CELL_MIN_HEIGHT,
-    GRID_GAP, PINNED_WINDOW_HEIGHT, PINNED_WINDOW_WIDTH, SUBTODO_INDENT,
+    CELL_MIN_WIDTH, GRID_GAP, PINNED_WINDOW_HEIGHT, PINNED_WINDOW_WIDTH, SUBTODO_INDENT,
 };
 use scrivi::options::WindowPlatform;
 use scrivi::store::{MemoryDb, CATEGORY_EMOJIS};
@@ -1168,7 +1168,7 @@ fn test_layout_stays_within_window_right_edge() {
                 "{label} @ {width} cat {cat_id}: card_rect {} exceeds {max_right}",
                 panel.card_rect.right()
             );
-            let inner_right = panel.card_rect.right() - 12.0;
+            let inner_right = panel.card_rect.right() - 16.0;
             assert!(
                 panel.delete_rect.right() <= inner_right + 0.01,
                 "{label} @ {width} cat {cat_id}: delete_rect {} exceeds {inner_right}",
@@ -1199,13 +1199,34 @@ fn test_layout_stays_within_window_right_edge() {
             let resize_rect = panel
                 .resize_handle_rect
                 .expect("unpinned category should expose resize_handle_rect");
+            let width_resize_rect = panel
+                .width_resize_handle_rect
+                .expect("unpinned category should expose width_resize_handle_rect");
+            let corner_resize_rect = panel
+                .corner_resize_handle_rect
+                .expect("unpinned category should expose corner_resize_handle_rect");
             assert!(
-                resize_rect.right() <= inner_right + 0.01
+                resize_rect.right() <= corner_resize_rect.left() + 0.01
                     && resize_rect.top() >= panel.scroll_rect.bottom() - 0.01
                     && resize_rect.bottom() <= panel.card_rect.bottom() + 0.01,
                 "{label} @ {width} cat {cat_id}: resize_handle_rect {resize_rect:?} out of bounds for card {:?} / scroll {:?}",
                 panel.card_rect,
                 panel.scroll_rect
+            );
+            assert!(
+                width_resize_rect.left() >= inner_right - 0.01
+                    && width_resize_rect.right() <= panel.card_rect.right() + 0.01
+                    && width_resize_rect.bottom() <= corner_resize_rect.top() + 0.01,
+                "{label} @ {width} cat {cat_id}: width_resize_handle_rect {width_resize_rect:?} out of bounds for card {:?}",
+                panel.card_rect
+            );
+            assert!(
+                corner_resize_rect.left() >= inner_right - 0.01
+                    && corner_resize_rect.top() >= panel.scroll_rect.bottom() - 0.01
+                    && corner_resize_rect.right() <= panel.card_rect.right() + 0.01
+                    && corner_resize_rect.bottom() <= panel.card_rect.bottom() + 0.01,
+                "{label} @ {width} cat {cat_id}: corner_resize_handle_rect {corner_resize_rect:?} out of bounds for card {:?}",
+                panel.card_rect
             );
 
             for &(todo_id, ref row) in &panel.todo_rows {
@@ -1999,6 +2020,210 @@ fn test_category_height_resize_drag_reset_and_persistence() {
 }
 
 #[test]
+fn test_category_width_and_corner_resize_drag_reset_and_persistence() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("todos.sqlite");
+    let mut db = MemoryDb::open(&db_path).unwrap();
+    let life_id = db.add_category("Life").unwrap();
+    let work_id = db.add_category("Work").unwrap();
+    let home_id = db.add_category("Home").unwrap();
+
+    let mut app = ScriviApp::new(
+        db,
+        Box::new(MockPlatform {
+            state: Rc::new(RefCell::new(MockPlatformState::default())),
+        }),
+        None,
+    );
+    let mut h = TestHarness::new(1200.0, 600.0);
+    h.pump(&mut app);
+
+    // Pinned mode hides right and corner resize handles as well
+    assert!(app.is_pinned());
+    assert!(app.snapshot().category_panels[&life_id]
+        .width_resize_handle_rect
+        .is_none());
+    assert!(app.snapshot().category_panels[&life_id]
+        .corner_resize_handle_rect
+        .is_none());
+
+    // Unpin to enter 3-column grid mode
+    pump_unpinned(&mut h, &mut app);
+    assert!(!app.is_pinned());
+
+    let life_panel = app.snapshot().category_panels[&life_id].clone();
+    let home_panel = app.snapshot().category_panels[&home_id].clone();
+    assert!((life_panel.card_rect.top() - home_panel.card_rect.top()).abs() < 0.5);
+    let initial_width = life_panel.card_rect.width();
+    let initial_height = life_panel.card_rect.height();
+    let width_handle = life_panel
+        .width_resize_handle_rect
+        .expect("unpinned category should have a right resize handle");
+
+    // Hovering the right resize handle uses a horizontal resize cursor
+    h.hover(&mut app, width_handle.center());
+    assert_eq!(app.last_cursor_icon(), CursorIcon::ResizeHorizontal);
+
+    // Stretching Life past the 3-column threshold widens Life, persists width, and wraps Home to row 2
+    let target_width = 580.0_f32;
+    let drag_dx = target_width - initial_width;
+    h.drag(
+        &mut app,
+        width_handle.center(),
+        width_handle.center() + vec2(drag_dx, 0.0),
+    );
+    h.pump(&mut app);
+
+    let persisted_width = app
+        .db()
+        .unwrap()
+        .category(life_id)
+        .unwrap()
+        .width
+        .expect("horizontal drag resize should persist category width");
+    assert!(
+        (persisted_width as f32 - target_width).abs() <= 2.0,
+        "expected ~{target_width}, got {persisted_width}"
+    );
+
+    let life_after = app.snapshot().category_panels[&life_id].card_rect;
+    let work_after = app.snapshot().category_panels[&work_id].card_rect;
+    let home_after = app.snapshot().category_panels[&home_id].card_rect;
+    let outer_right = app.snapshot().outer_scroll_rect.right();
+    assert!((life_after.width() - persisted_width as f32).abs() < 0.5);
+    assert!(work_after.left() >= life_after.right() + GRID_GAP - 0.5);
+    assert!((work_after.right() - outer_right).abs() < 0.5);
+    assert!(work_after.width() >= CELL_MIN_WIDTH - 0.5);
+    assert!(home_after.top() >= life_after.bottom() + GRID_GAP - 0.5);
+
+    // Reopening from disk preserves the custom category width
+    drop(app);
+    let reopened = MemoryDb::open(&db_path).unwrap();
+    assert_eq!(
+        reopened.category(life_id).unwrap().width,
+        Some(persisted_width)
+    );
+    let mut app = ScriviApp::new(
+        reopened,
+        Box::new(MockPlatform {
+            state: Rc::new(RefCell::new(MockPlatformState::default())),
+        }),
+        None,
+    );
+    let mut h2 = TestHarness::new(1200.0, 600.0);
+    pump_unpinned(&mut h2, &mut app);
+    assert!(
+        (app.snapshot().category_panels[&life_id].card_rect.width() - persisted_width as f32)
+            .abs()
+            < 0.5
+    );
+
+    // Dragging far left clamps width to CELL_MIN_WIDTH
+    let width_handle = app.snapshot().category_panels[&life_id]
+        .width_resize_handle_rect
+        .unwrap();
+    h2.drag(&mut app, width_handle.center(), width_handle.center() - vec2(400.0, 0.0));
+    h2.pump(&mut app);
+    assert_eq!(
+        app.db().unwrap().category(life_id).unwrap().width,
+        Some(CELL_MIN_WIDTH as i64)
+    );
+    assert!(
+        (app.snapshot().category_panels[&life_id].card_rect.width() - CELL_MIN_WIDTH).abs() < 0.5
+    );
+
+    // Stretch wider again and also give Life a custom height
+    let width_handle = app.snapshot().category_panels[&life_id]
+        .width_resize_handle_rect
+        .unwrap();
+    h2.drag(&mut app, width_handle.center(), width_handle.center() + vec2(140.0, 0.0));
+    h2.pump(&mut app);
+    let before_custom_height = app.snapshot().category_panels[&life_id].card_rect.height();
+    let height_handle = app.snapshot().category_panels[&life_id]
+        .resize_handle_rect
+        .unwrap();
+    h2.drag(&mut app, height_handle.center(), height_handle.center() + vec2(0.0, 80.0));
+    h2.pump(&mut app);
+    let custom_width = app.db().unwrap().category(life_id).unwrap().width.unwrap();
+    let custom_height = app.db().unwrap().category(life_id).unwrap().height.unwrap();
+    assert!(custom_width > CELL_MIN_WIDTH as i64);
+    assert!(custom_height > before_custom_height as i64);
+
+    // Failed DB update on width surfaces Error modal and preserves previous width
+    app.db()
+        .unwrap()
+        .exec_sql_for_test(
+            "CREATE TRIGGER prevent_width_reset BEFORE UPDATE OF width ON categories
+             BEGIN SELECT RAISE(ABORT, 'width update blocked'); END;",
+        )
+        .unwrap();
+    let width_handle = app.snapshot().category_panels[&life_id]
+        .width_resize_handle_rect
+        .unwrap();
+    h2.advance_time(1.0);
+    h2.click(&mut app, width_handle.center());
+    h2.click(&mut app, width_handle.center());
+    assert_eq!(app.active_modal_title(), Some("Error"));
+    assert_eq!(
+        app.db().unwrap().category(life_id).unwrap().width,
+        Some(custom_width)
+    );
+    let ok_rect = find_modal_button(&app, "OK");
+    h2.click(&mut app, ok_rect.center());
+    app.db()
+        .unwrap()
+        .exec_sql_for_test("DROP TRIGGER prevent_width_reset;")
+        .unwrap();
+
+    // Double-clicking the right handle resets width to None while keeping custom height
+    let width_handle = app.snapshot().category_panels[&life_id]
+        .width_resize_handle_rect
+        .unwrap();
+    h2.advance_time(1.0);
+    h2.click(&mut app, width_handle.center());
+    h2.click(&mut app, width_handle.center());
+    assert_eq!(app.db().unwrap().category(life_id).unwrap().width, None);
+    assert_eq!(
+        app.db().unwrap().category(life_id).unwrap().height,
+        Some(custom_height)
+    );
+
+    // Hovering the bottom-right corner handle uses ResizeNwSe and dragging resizes both dimensions
+    let corner_handle = app.snapshot().category_panels[&life_id]
+        .corner_resize_handle_rect
+        .expect("unpinned category should have a corner resize handle");
+    h2.hover(&mut app, corner_handle.center());
+    assert_eq!(app.last_cursor_icon(), CursorIcon::ResizeNwSe);
+
+    let before_corner = app.snapshot().category_panels[&life_id].card_rect;
+    h2.drag(
+        &mut app,
+        corner_handle.center(),
+        corner_handle.center() + vec2(120.0, 90.0),
+    );
+    h2.pump(&mut app);
+    let cat = app.db().unwrap().category(life_id).unwrap();
+    let corner_w = cat.width.expect("corner drag should persist width");
+    let corner_h = cat.height.expect("corner drag should persist height");
+    assert!((corner_w as f32 - (before_corner.width() + 120.0)).abs() <= 2.0);
+    assert!((corner_h as f32 - (before_corner.height() + 90.0)).abs() <= 2.0);
+
+    // Double-clicking the corner handle resets both width and height to None
+    let corner_handle = app.snapshot().category_panels[&life_id]
+        .corner_resize_handle_rect
+        .unwrap();
+    h2.advance_time(1.0);
+    h2.click(&mut app, corner_handle.center());
+    h2.click(&mut app, corner_handle.center());
+    let reset_cat = app.db().unwrap().category(life_id).unwrap();
+    assert_eq!(reset_cat.width, None);
+    assert_eq!(reset_cat.height, None);
+    let reset_rect = app.snapshot().category_panels[&life_id].card_rect;
+    assert!((reset_rect.width() - initial_width).abs() < 0.5);
+    assert!((reset_rect.height() - initial_height).abs() < 0.5);
+}
+
+#[test]
 fn test_textbox_padding_and_font_size() {
     let mut db = MemoryDb::open_in_memory().unwrap();
     let life_id = db.add_category("Life").unwrap();
@@ -2020,7 +2245,7 @@ fn test_textbox_padding_and_font_size() {
         FONT_SIZE_BODY
     );
 
-    // New category single-line textbox reflects larger font + generous padding and aligns with Add button
+    // New category single-line textbox reflects compact padding and aligns with emoji & Add button
     let snap = app.snapshot();
     let cat_emoji_rect = snap.new_cat_emoji_rect.unwrap();
     let cat_input_rect = snap.new_cat_input_rect.unwrap();
@@ -2041,18 +2266,28 @@ fn test_textbox_padding_and_font_size() {
     );
     let cat_outer_h = (cat_input_rect + SINGLELINE_TEXTBOX_MARGIN).height();
     assert!(
-        cat_add_rect.height() + 0.01 >= cat_outer_h,
-        "Add button ({}) shorter than padded category input ({cat_outer_h})",
+        cat_outer_h < 40.0,
+        "new category input outer height ({cat_outer_h}) should be thinner than old 44px bar"
+    );
+    let expected_cat_bar_h = cat_outer_h.max(32.0);
+    assert!(
+        (cat_add_rect.height() - expected_cat_bar_h).abs() < 0.5,
+        "Add button ({}) does not match compact category bar height ({expected_cat_bar_h})",
         cat_add_rect.height()
     );
+    assert!(
+        (cat_emoji_rect.height() - expected_cat_bar_h).abs() < 0.5,
+        "Emoji button ({}) does not match compact category bar height ({expected_cat_bar_h})",
+        cat_emoji_rect.height()
+    );
 
-    // Category multiline todo textbox reflects 2 rows of larger font + multiline padding
+    // Category multiline todo textbox starts thin at 1 row and grows on Shift+Enter
     let panel = &snap.category_panels[&life_id];
     assert!(
-        panel.todo_input_rect.height() + 0.01 >= 2.0 * single_row_h,
-        "todo input inner height too short: {} < {}",
-        panel.todo_input_rect.height(),
-        2.0 * single_row_h
+        panel.todo_input_rect.height() + 0.01 >= single_row_h
+            && panel.todo_input_rect.height() < 2.0 * single_row_h,
+        "todo input inner height should start at 1 row: {} vs single_row_h={single_row_h}",
+        panel.todo_input_rect.height()
     );
     assert!(
         panel.todo_input_rect.left() - panel.card_rect.left() + 0.01
@@ -2060,15 +2295,32 @@ fn test_textbox_padding_and_font_size() {
         "todo input missing left margin: {}",
         panel.todo_input_rect.left() - panel.card_rect.left()
     );
-    let min_multiline_outer_h = 2.0 * single_row_h + MULTILINE_TEXTBOX_MARGIN.sum().y;
+    let min_multiline_outer_h = single_row_h + MULTILINE_TEXTBOX_MARGIN.sum().y;
     assert!(
-        panel.todo_add_rect.height() + 0.01 >= min_multiline_outer_h,
-        "todo row height ({}) shorter than padded multiline input ({min_multiline_outer_h})",
-        panel.todo_add_rect.height()
+        min_multiline_outer_h < 36.0,
+        "todo input outer height ({min_multiline_outer_h}) should be thinner than old 2-row box"
+    );
+    assert!(
+        (panel.todo_add_rect.height() - min_multiline_outer_h.max(30.0)).abs() < 0.5,
+        "todo add button height ({}) does not match compact 1-row input ({})",
+        panel.todo_add_rect.height(),
+        min_multiline_outer_h.max(30.0)
+    );
+
+    let todo_input_rect = panel.todo_input_rect;
+    let initial_todo_input_h = todo_input_rect.height();
+    h.replace_text(&mut app, todo_input_rect, "Line 1\nLine 2");
+    let expanded_todo_input_h = app.snapshot().category_panels[&life_id]
+        .todo_input_rect
+        .height();
+    assert!(
+        expanded_todo_input_h >= 1.9 * single_row_h
+            && expanded_todo_input_h > initial_todo_input_h,
+        "Shift+Enter multiline todo input did not expand from {initial_todo_input_h} to >= 2 rows ({expanded_todo_input_h})"
     );
 
     // Todo title renders at FONT_SIZE_BODY
-    let title_metrics = &snap.title_metrics[&todo_id];
+    let title_metrics = &app.snapshot().title_metrics[&todo_id];
     let expected_galley_h = h.ctx.fonts(|f| {
         f.layout_no_wrap(
             "Readable todo item".into(),

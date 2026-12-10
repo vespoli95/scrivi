@@ -5,7 +5,7 @@ use std::path::Path;
 use rusqlite::{params, Connection, OptionalExtension};
 use thiserror::Error;
 
-use crate::layout::{CELL_MAX_HEIGHT, CELL_MIN_HEIGHT};
+use crate::layout::{CELL_MAX_HEIGHT, CELL_MAX_WIDTH, CELL_MIN_HEIGHT, CELL_MIN_WIDTH};
 use crate::theme::{valid_app_theme, valid_category_color, DEFAULT_THEME};
 
 pub const CATEGORY_EMOJIS: &[&str] = &[
@@ -16,6 +16,13 @@ pub const CATEGORY_EMOJIS: &[&str] = &[
 
 pub fn valid_category_icon(icon: &str) -> bool {
     icon.is_empty() || CATEGORY_EMOJIS.contains(&icon)
+}
+
+pub fn valid_category_width(width: Option<i64>) -> bool {
+    match width {
+        None => true,
+        Some(w) => (CELL_MIN_WIDTH as i64..=CELL_MAX_WIDTH as i64).contains(&w),
+    }
 }
 
 pub fn valid_category_height(height: Option<i64>) -> bool {
@@ -45,6 +52,7 @@ pub struct Category {
     pub icon: String,
     pub color: String,
     pub position: i64,
+    pub width: Option<i64>,
     pub height: Option<i64>,
 }
 
@@ -167,6 +175,7 @@ impl MemoryDb {
         self.migrate_category_icons()?;
         self.migrate_appearance_and_order()?;
         self.migrate_subcategories()?;
+        self.migrate_category_width()?;
         self.migrate_category_height()?;
         self.migrate_todo_priority()?;
         self.recover_uncategorized()?;
@@ -307,6 +316,15 @@ impl MemoryDb {
         Ok(())
     }
 
+    fn migrate_category_width(&self) -> Result<(), StoreError> {
+        let conn = self.conn()?;
+        if !Self::table_has_column(conn, "categories", "width")? {
+            conn.execute_batch("ALTER TABLE categories ADD COLUMN width INTEGER")
+                .map_err(|e| StoreError::Storage(format!("migrate category width: {e}")))?;
+        }
+        Ok(())
+    }
+
     fn migrate_category_height(&self) -> Result<(), StoreError> {
         let conn = self.conn()?;
         if !Self::table_has_column(conn, "categories", "height")? {
@@ -383,7 +401,7 @@ impl MemoryDb {
         let loaded = {
             let conn = self.conn()?;
             let mut stmt = conn
-                .prepare("SELECT id, name, icon, color, position, height FROM categories")
+                .prepare("SELECT id, name, icon, color, position, width, height FROM categories")
                 .map_err(|e| StoreError::Storage(format!("load categories: {e}")))?;
             let rows = stmt
                 .query_map([], |row| {
@@ -393,7 +411,8 @@ impl MemoryDb {
                         icon: row.get(2)?,
                         color: row.get(3)?,
                         position: row.get(4)?,
-                        height: row.get(5)?,
+                        width: row.get(5)?,
+                        height: row.get(6)?,
                     })
                 })
                 .map_err(|e| StoreError::Storage(format!("load categories: {e}")))?;
@@ -405,6 +424,12 @@ impl MemoryDb {
                     return Err(StoreError::Storage(format!(
                         "read category {}: unknown color {:?}",
                         item.id, item.color
+                    )));
+                }
+                if !valid_category_width(item.width) {
+                    return Err(StoreError::Storage(format!(
+                        "read category {}: invalid width {:?}",
+                        item.id, item.width
                     )));
                 }
                 if !valid_category_height(item.height) {
@@ -522,6 +547,7 @@ impl MemoryDb {
                 icon: icon.to_string(),
                 color: String::new(),
                 position,
+                width: None,
                 height: None,
             },
         );
@@ -570,6 +596,28 @@ impl MemoryDb {
         Ok(())
     }
 
+    pub fn set_category_width(&mut self, id: i64, width: Option<i64>) -> Result<(), StoreError> {
+        if !self.categories.contains_key(&id) {
+            return Err(StoreError::CategoryNotFound);
+        }
+        if !valid_category_width(width) {
+            return Err(StoreError::Validation(format!(
+                "category width must be between {} and {} pixels",
+                CELL_MIN_WIDTH as i64, CELL_MAX_WIDTH as i64
+            )));
+        }
+        self.conn()?
+            .execute(
+                "UPDATE categories SET width = ?1 WHERE id = ?2",
+                params![width, id],
+            )
+            .map_err(|e| StoreError::Storage(format!("save category width: {e}")))?;
+        if let Some(item) = self.categories.get_mut(&id) {
+            item.width = width;
+        }
+        Ok(())
+    }
+
     pub fn set_category_height(&mut self, id: i64, height: Option<i64>) -> Result<(), StoreError> {
         if !self.categories.contains_key(&id) {
             return Err(StoreError::CategoryNotFound);
@@ -587,6 +635,40 @@ impl MemoryDb {
             )
             .map_err(|e| StoreError::Storage(format!("save category height: {e}")))?;
         if let Some(item) = self.categories.get_mut(&id) {
+            item.height = height;
+        }
+        Ok(())
+    }
+
+    pub fn set_category_size(
+        &mut self,
+        id: i64,
+        width: Option<i64>,
+        height: Option<i64>,
+    ) -> Result<(), StoreError> {
+        if !self.categories.contains_key(&id) {
+            return Err(StoreError::CategoryNotFound);
+        }
+        if !valid_category_width(width) {
+            return Err(StoreError::Validation(format!(
+                "category width must be between {} and {} pixels",
+                CELL_MIN_WIDTH as i64, CELL_MAX_WIDTH as i64
+            )));
+        }
+        if !valid_category_height(height) {
+            return Err(StoreError::Validation(format!(
+                "category height must be between {} and {} pixels",
+                CELL_MIN_HEIGHT as i64, CELL_MAX_HEIGHT as i64
+            )));
+        }
+        self.conn()?
+            .execute(
+                "UPDATE categories SET width = ?1, height = ?2 WHERE id = ?3",
+                params![width, height, id],
+            )
+            .map_err(|e| StoreError::Storage(format!("save category size: {e}")))?;
+        if let Some(item) = self.categories.get_mut(&id) {
+            item.width = width;
             item.height = height;
         }
         Ok(())
@@ -1218,6 +1300,7 @@ mod tests {
                 icon: String::new(),
                 color: String::new(),
                 position: 1,
+                width: None,
                 height: None,
             }
         );
@@ -1724,6 +1807,77 @@ mod tests {
             .unwrap();
         db.set_category_height(id, None).unwrap();
         check_persisted(&db, None);
+        db.close().unwrap();
+    }
+
+    #[test]
+    fn test_category_width_and_size_persist_and_preserve_cache_on_failure() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("todos.sqlite");
+        let mut db = MemoryDb::open(&path).unwrap();
+        let id = db.add_category("Life").unwrap();
+        assert_eq!(db.category(id).unwrap().width, None);
+        assert_eq!(db.category(id).unwrap().height, None);
+
+        let check_persisted = |db: &MemoryDb, expected_w: Option<i64>, expected_h: Option<i64>| {
+            let mut reopened = MemoryDb::open(&path).unwrap();
+            assert_eq!(db.category(id).unwrap().width, expected_w);
+            assert_eq!(db.category(id).unwrap().height, expected_h);
+            assert_eq!(reopened.category(id).unwrap().width, expected_w);
+            assert_eq!(reopened.category(id).unwrap().height, expected_h);
+            reopened.close().unwrap();
+        };
+
+        db.set_category_width(id, Some(480)).unwrap();
+        check_persisted(&db, Some(480), None);
+
+        assert!(matches!(
+            db.set_category_width(42, Some(480)),
+            Err(StoreError::CategoryNotFound)
+        ));
+        assert!(matches!(
+            db.set_category_width(id, Some(100)),
+            Err(StoreError::Validation(_))
+        ));
+        assert!(matches!(
+            db.set_category_width(id, Some(2500)),
+            Err(StoreError::Validation(_))
+        ));
+
+        db.exec_sql_for_test(
+            "CREATE TRIGGER prevent_width_update BEFORE UPDATE OF width ON categories
+             BEGIN SELECT RAISE(ABORT, 'width blocked'); END;",
+        )
+        .unwrap();
+        assert!(db.set_category_width(id, Some(520)).is_err());
+        check_persisted(&db, Some(480), None);
+        assert!(db.set_category_size(id, Some(540), Some(380)).is_err());
+        check_persisted(&db, Some(480), None);
+
+        db.exec_sql_for_test("DROP TRIGGER prevent_width_update;")
+            .unwrap();
+        db.set_category_size(id, Some(540), Some(380)).unwrap();
+        check_persisted(&db, Some(540), Some(380));
+
+        assert!(matches!(
+            db.set_category_size(42, Some(500), Some(300)),
+            Err(StoreError::CategoryNotFound)
+        ));
+        assert!(matches!(
+            db.set_category_size(id, Some(100), Some(300)),
+            Err(StoreError::Validation(_))
+        ));
+        assert!(matches!(
+            db.set_category_size(id, Some(500), Some(100)),
+            Err(StoreError::Validation(_))
+        ));
+
+        db.set_category_width(id, None).unwrap();
+        check_persisted(&db, None, Some(380));
+        db.set_category_size(id, Some(500), Some(420)).unwrap();
+        check_persisted(&db, Some(500), Some(420));
+        db.set_category_size(id, None, None).unwrap();
+        check_persisted(&db, None, None);
         db.close().unwrap();
     }
 

@@ -9,9 +9,10 @@ use egui::{
 
 use crate::icons;
 use crate::layout::{
-    compute_category_drop_index, compute_category_grid_with_heights, compute_heading_layout,
-    compute_nested_todo_drop, compute_pinned_category_stack, TodoDropRow, TodoDropTarget,
-    CELL_MAX_HEIGHT, CELL_MIN_HEIGHT, CELL_MIN_WIDTH, GRID_GAP, SUBTODO_INDENT,
+    compute_category_drop_index, compute_category_grid_with_sizes, compute_heading_layout,
+    compute_nested_todo_drop, compute_pinned_category_stack, CategorySizeOverride, TodoDropRow,
+    TodoDropTarget, CELL_MAX_HEIGHT, CELL_MAX_WIDTH, CELL_MIN_HEIGHT, CELL_MIN_WIDTH, GRID_GAP,
+    SUBTODO_INDENT,
 };
 use crate::options::WindowPlatform;
 use crate::store::{MemoryDb, Todo, CATEGORY_EMOJIS};
@@ -22,8 +23,8 @@ use crate::theme::{
 };
 use crate::updates::{UpdateController, UpdateEvent};
 
-pub const SINGLELINE_TEXTBOX_MARGIN: egui::Margin = egui::Margin::symmetric(14, 12);
-pub const MULTILINE_TEXTBOX_MARGIN: egui::Margin = egui::Margin::symmetric(10, 8);
+pub const SINGLELINE_TEXTBOX_MARGIN: egui::Margin = egui::Margin::symmetric(10, 6);
+pub const MULTILINE_TEXTBOX_MARGIN: egui::Margin = egui::Margin::symmetric(8, 5);
 
 #[derive(Clone, Debug)]
 pub struct RenderedTitleLine {
@@ -70,6 +71,8 @@ pub struct CategoryPanelRects {
     pub scroll_rect: Rect,
     pub content_height: f32,
     pub resize_handle_rect: Option<Rect>,
+    pub width_resize_handle_rect: Option<Rect>,
+    pub corner_resize_handle_rect: Option<Rect>,
     pub todo_rows: Vec<(i64, TodoRowRects)>,
 }
 
@@ -132,12 +135,22 @@ enum DragPayload {
     Todo(i64),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResizeAxis {
+    Vertical,
+    Horizontal,
+    Both,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct ActiveCategoryResize {
     category_id: i64,
-    start_pointer_y: f32,
+    axis: ResizeAxis,
+    start_pointer: Pos2,
     start_outer_scroll: f32,
+    start_width: f32,
     start_height: f32,
+    current_width: f32,
     current_height: f32,
     moved: bool,
 }
@@ -214,6 +227,7 @@ pub struct ScriviApp {
     inner_content_heights: HashMap<i64, f32>,
     inner_scroll_rects: HashMap<i64, Rect>,
     grid_columns: usize,
+    grid_width: f32,
     category_rects: HashMap<i64, Rect>,
     todo_row_rects: HashMap<i64, Vec<TodoDropRow>>,
     active_drag: Option<DragPayload>,
@@ -255,6 +269,7 @@ impl ScriviApp {
             inner_content_heights: HashMap::new(),
             inner_scroll_rects: HashMap::new(),
             grid_columns: 2,
+            grid_width: 0.0,
             category_rects: HashMap::new(),
             todo_row_rects: HashMap::new(),
             active_drag: None,
@@ -296,6 +311,7 @@ impl ScriviApp {
             inner_content_heights: HashMap::new(),
             inner_scroll_rects: HashMap::new(),
             grid_columns: 2,
+            grid_width: 0.0,
             category_rects: HashMap::new(),
             todo_row_rects: HashMap::new(),
             active_drag: None,
@@ -575,22 +591,51 @@ impl ScriviApp {
         let pointer_pos = ctx
             .input(|i| i.pointer.interact_pos())
             .or(self.last_resize_pos);
+        let max_drag_width = self.grid_width.clamp(CELL_MIN_WIDTH, CELL_MAX_WIDTH);
 
         let update_resize = |resize: &mut ActiveCategoryResize, pos: Pos2, outer_scroll: f32| {
+            let delta_x = pos.x - resize.start_pointer.x;
             let delta_y =
-                (pos.y + outer_scroll) - (resize.start_pointer_y + resize.start_outer_scroll);
-            if delta_y.abs() >= 1.0 {
-                resize.moved = true;
+                (pos.y + outer_scroll) - (resize.start_pointer.y + resize.start_outer_scroll);
+            match resize.axis {
+                ResizeAxis::Vertical => {
+                    if delta_y.abs() >= 1.0 {
+                        resize.moved = true;
+                    }
+                    resize.current_height =
+                        (resize.start_height + delta_y).clamp(CELL_MIN_HEIGHT, CELL_MAX_HEIGHT);
+                }
+                ResizeAxis::Horizontal => {
+                    if delta_x.abs() >= 1.0 {
+                        resize.moved = true;
+                    }
+                    resize.current_width =
+                        (resize.start_width + delta_x).clamp(CELL_MIN_WIDTH, max_drag_width);
+                }
+                ResizeAxis::Both => {
+                    if delta_x.abs() >= 1.0 || delta_y.abs() >= 1.0 {
+                        resize.moved = true;
+                    }
+                    resize.current_width =
+                        (resize.start_width + delta_x).clamp(CELL_MIN_WIDTH, max_drag_width);
+                    resize.current_height =
+                        (resize.start_height + delta_y).clamp(CELL_MIN_HEIGHT, CELL_MAX_HEIGHT);
+                }
             }
-            resize.current_height =
-                (resize.start_height + delta_y).clamp(CELL_MIN_HEIGHT, CELL_MAX_HEIGHT);
         };
 
         if pointer_down {
-            ctx.set_cursor_icon(CursorIcon::ResizeVertical);
+            let cursor = match resize.axis {
+                ResizeAxis::Vertical => CursorIcon::ResizeVertical,
+                ResizeAxis::Horizontal => CursorIcon::ResizeHorizontal,
+                ResizeAxis::Both => CursorIcon::ResizeNwSe,
+            };
+            ctx.set_cursor_icon(cursor);
             if let Some(pos) = pointer_pos {
                 self.last_resize_pos = Some(pos);
-                if self.outer_scroll_rect.is_positive() {
+                if matches!(resize.axis, ResizeAxis::Vertical | ResizeAxis::Both)
+                    && self.outer_scroll_rect.is_positive()
+                {
                     let max_outer =
                         (self.outer_content_height - self.outer_scroll_rect.height()).max(0.0);
                     let now = Instant::now();
@@ -620,7 +665,7 @@ impl ScriviApp {
             return;
         }
 
-        // Pointer released: finalize height
+        // Pointer released: finalize dimensions
         self.active_resize = None;
         self.last_auto_scroll = None;
         let release_pos = pointer_pos.or(self.last_resize_pos);
@@ -631,12 +676,34 @@ impl ScriviApp {
         }
 
         if resize.moved {
-            let saved = resize
+            let saved_w = resize
+                .current_width
+                .round()
+                .clamp(CELL_MIN_WIDTH, max_drag_width) as i64;
+            let saved_h = resize
                 .current_height
                 .round()
                 .clamp(CELL_MIN_HEIGHT, CELL_MAX_HEIGHT) as i64;
+            let can_persist_width = self.grid_width > CELL_MIN_WIDTH + 0.5;
             if let Some(db) = self.db.as_mut() {
-                if let Err(err) = db.set_category_height(resize.category_id, Some(saved)) {
+                let res = match resize.axis {
+                    ResizeAxis::Vertical => db.set_category_height(resize.category_id, Some(saved_h)),
+                    ResizeAxis::Horizontal => {
+                        if can_persist_width {
+                            db.set_category_width(resize.category_id, Some(saved_w))
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    ResizeAxis::Both => {
+                        if can_persist_width {
+                            db.set_category_size(resize.category_id, Some(saved_w), Some(saved_h))
+                        } else {
+                            db.set_category_height(resize.category_id, Some(saved_h))
+                        }
+                    }
+                };
+                if let Err(err) = res {
                     self.push_error(err.to_string());
                 }
             }
@@ -873,12 +940,21 @@ impl ScriviApp {
                 });
             });
 
-            ui.add_space(8.0);
+            ui.add_space(6.0);
 
             // Add category row
             ui.horizontal(|ui| {
-                let emoji_resp =
-                    emoji_button(ui, &self.new_category_icon, false, vec2(44.0, 44.0), theme_name);
+                let row_min_height = (ui
+                    .fonts(|f| f.row_height(&FontId::proportional(FONT_SIZE_BODY)))
+                    + SINGLELINE_TEXTBOX_MARGIN.sum().y)
+                    .max(32.0);
+                let emoji_resp = emoji_button(
+                    ui,
+                    &self.new_category_icon,
+                    false,
+                    vec2(row_min_height, row_min_height),
+                    theme_name,
+                );
                 self.snapshot.new_cat_emoji_rect = Some(emoji_resp.rect);
                 if emoji_resp.clicked() {
                     self.push_modal(Modal::EmojiPicker {
@@ -912,7 +988,9 @@ impl ScriviApp {
                 let submitted = output.response.lost_focus()
                     && ui.input(|i| i.key_pressed(Key::Enter));
 
-                let add_height = (output.response.rect + entry_margin).height().max(44.0);
+                let add_height = (output.response.rect + entry_margin)
+                    .height()
+                    .max(row_min_height);
                 let add_resp = icon_text_button_sized(
                     ui,
                     "Add category",
@@ -968,15 +1046,25 @@ impl ScriviApp {
 
         let mut pending_actions: Vec<UiAction> = Vec::new();
         let mut grid_columns = self.grid_columns;
+        let mut recorded_grid_width = self.grid_width;
         let mut grid_content_height = 0.0_f32;
-        let custom_heights: Vec<Option<f32>> = groups
+        let size_overrides: Vec<CategorySizeOverride> = groups
             .iter()
             .map(|g| {
-                if let Some(resize) = self.active_resize.filter(|r| r.category_id == g.id) {
-                    Some(resize.current_height)
-                } else {
-                    g.height.map(|h| h as f32)
-                }
+                let active = self.active_resize.filter(|r| r.category_id == g.id);
+                let width = match active {
+                    Some(r) if matches!(r.axis, ResizeAxis::Horizontal | ResizeAxis::Both) => {
+                        Some(r.current_width)
+                    }
+                    _ => g.width.map(|w| w as f32),
+                };
+                let height = match active {
+                    Some(r) if matches!(r.axis, ResizeAxis::Vertical | ResizeAxis::Both) => {
+                        Some(r.current_height)
+                    }
+                    _ => g.height.map(|h| h as f32),
+                };
+                CategorySizeOverride { width, height }
             })
             .collect();
 
@@ -987,6 +1075,7 @@ impl ScriviApp {
             .vertical_scroll_offset(self.outer_scroll_offset)
             .show(ui, |ui| {
                 let grid_width = ui.available_width().min(avail_rect.width()).max(0.0);
+                recorded_grid_width = grid_width;
                 let grid = if self.pinned {
                     compute_pinned_category_stack(
                         groups.len(),
@@ -995,8 +1084,8 @@ impl ScriviApp {
                         GRID_GAP,
                     )
                 } else {
-                    compute_category_grid_with_heights(
-                        &custom_heights,
+                    compute_category_grid_with_sizes(
+                        &size_overrides,
                         vec2(grid_width, avail_rect.height()),
                         vec2(CELL_MIN_WIDTH, CELL_MIN_HEIGHT),
                         GRID_GAP,
@@ -1031,6 +1120,7 @@ impl ScriviApp {
             });
 
         self.grid_columns = grid_columns;
+        self.grid_width = recorded_grid_width;
         self.outer_content_height = grid_content_height;
         self.snapshot.outer_content_height = grid_content_height;
         self.outer_scroll_rect = scroll_out.inner_rect;
@@ -1066,11 +1156,12 @@ impl ScriviApp {
         ui.painter()
             .rect(card_rect, CornerRadius::same(10), fill, border_stroke, egui::StrokeKind::Inside);
 
+        let right_inset = if self.pinned { 12.0 } else { 16.0 };
         let bottom_inset = if self.pinned { 12.0 } else { 16.0 };
         let inner_rect = Rect::from_min_max(
             pos2(card_rect.left() + 12.0, card_rect.top() + 12.0),
             pos2(
-                (card_rect.right() - 12.0).max(card_rect.left() + 12.0),
+                (card_rect.right() - right_inset).max(card_rect.left() + 12.0),
                 (card_rect.bottom() - bottom_inset).max(card_rect.top() + 12.0),
             ),
         );
@@ -1224,7 +1315,7 @@ impl ScriviApp {
             self.focus_todo_entry = None;
         }
 
-        let add_side = 36.0;
+        let add_side = 30.0;
         let spacing = card_ui.spacing().item_spacing.x;
         let entry_outer_width = (inner_rect.width() - add_side - spacing).max(24.0);
         let row_top = card_ui.cursor().top();
@@ -1251,7 +1342,7 @@ impl ScriviApp {
             draft,
             "What needs doing?",
             entry_outer_width,
-            2,
+            1,
             focus_this,
         );
         let todo_input_rect = entry_resp.rect;
@@ -1395,12 +1486,59 @@ impl ScriviApp {
         );
         self.todo_row_rects.insert(group.id, row_rects_for_drop);
 
-        let resize_handle_rect = if self.pinned {
-            None
+        let (resize_handle_rect, width_resize_handle_rect, corner_resize_handle_rect) = if self.pinned {
+            (None, None, None)
         } else {
+            let clip_rect = ui.clip_rect().intersect(card_rect);
+            let active_axis = self
+                .active_resize
+                .filter(|r| r.category_id == group.id)
+                .map(|r| r.axis);
+            let max_drag_width = self.grid_width.clamp(CELL_MIN_WIDTH, CELL_MAX_WIDTH);
+
+            let start_resize = |axis: ResizeAxis, resp: &Response, fallback: Pos2| {
+                let pointer_pos = resp.interact_pointer_pos();
+                let start_pointer = ui
+                    .ctx()
+                    .input(|i| i.pointer.press_origin())
+                    .or(pointer_pos)
+                    .unwrap_or(fallback);
+                let start_width = card_rect.width().clamp(CELL_MIN_WIDTH, max_drag_width);
+                let start_height = card_rect.height();
+                let delta = pointer_pos.map(|p| p - start_pointer).unwrap_or(Vec2::ZERO);
+                let current_width = match axis {
+                    ResizeAxis::Horizontal | ResizeAxis::Both => {
+                        (start_width + delta.x).clamp(CELL_MIN_WIDTH, max_drag_width)
+                    }
+                    ResizeAxis::Vertical => start_width,
+                };
+                let current_height = match axis {
+                    ResizeAxis::Vertical | ResizeAxis::Both => {
+                        (start_height + delta.y).clamp(CELL_MIN_HEIGHT, CELL_MAX_HEIGHT)
+                    }
+                    ResizeAxis::Horizontal => start_height,
+                };
+                let moved = match axis {
+                    ResizeAxis::Vertical => delta.y.abs() >= 1.0,
+                    ResizeAxis::Horizontal => delta.x.abs() >= 1.0,
+                    ResizeAxis::Both => delta.x.abs() >= 1.0 || delta.y.abs() >= 1.0,
+                };
+                ActiveCategoryResize {
+                    category_id: group.id,
+                    axis,
+                    start_pointer,
+                    start_outer_scroll: self.outer_scroll_offset,
+                    start_width,
+                    start_height,
+                    current_width,
+                    current_height,
+                    moved,
+                }
+            };
+
             let handle_rect = Rect::from_min_max(
                 pos2(card_rect.left() + 12.0, card_rect.bottom() - 14.0),
-                pos2(card_rect.right() - 12.0, card_rect.bottom()),
+                pos2(card_rect.right() - 16.0, card_rect.bottom()),
             );
             let resize_resp = ui
                 .interact(
@@ -1410,25 +1548,17 @@ impl ScriviApp {
                 )
                 .on_hover_cursor(CursorIcon::ResizeVertical)
                 .on_hover_text("Drag to resize height · Double-click to reset");
-            let grip_color = if is_resizing {
+            let grip_color = if matches!(active_axis, Some(ResizeAxis::Vertical | ResizeAxis::Both)) {
                 p.primary
             } else if resize_resp.hovered() {
                 p.foreground
             } else {
                 p.border
             };
-            paint_resize_grip(
-                ui,
-                ui.clip_rect().intersect(card_rect),
-                handle_rect,
-                grip_color,
-            );
+            paint_resize_grip(ui, clip_rect, handle_rect, grip_color);
 
             if resize_resp.double_clicked() {
-                if self
-                    .active_resize
-                    .is_some_and(|r| r.category_id == group.id)
-                {
+                if active_axis.is_some() {
                     self.active_resize = None;
                     self.last_resize_pos = None;
                 }
@@ -1437,30 +1567,99 @@ impl ScriviApp {
                     height: None,
                 });
             } else if resize_resp.drag_started() && self.active_drag.is_none() {
-                let pointer_pos = resize_resp.interact_pointer_pos();
-                let start_pointer_y = ui
-                    .ctx()
-                    .input(|i| i.pointer.press_origin())
-                    .or(pointer_pos)
-                    .map(|pos| pos.y)
-                    .unwrap_or(card_rect.bottom());
-                let start_height = card_rect.height();
-                let delta_y = pointer_pos
-                    .map(|pos| pos.y - start_pointer_y)
-                    .unwrap_or(0.0);
-                let current_height =
-                    (start_height + delta_y).clamp(CELL_MIN_HEIGHT, CELL_MAX_HEIGHT);
-                self.active_resize = Some(ActiveCategoryResize {
-                    category_id: group.id,
-                    start_pointer_y,
-                    start_outer_scroll: self.outer_scroll_offset,
-                    start_height,
-                    current_height,
-                    moved: delta_y.abs() >= 1.0,
-                });
-                self.last_resize_pos = pointer_pos;
+                self.last_resize_pos = resize_resp.interact_pointer_pos();
+                self.active_resize = Some(start_resize(
+                    ResizeAxis::Vertical,
+                    &resize_resp,
+                    pos2(card_rect.center().x, card_rect.bottom()),
+                ));
             }
-            Some(handle_rect)
+
+            let width_handle_rect = Rect::from_min_max(
+                pos2(card_rect.right() - 14.0, card_rect.top() + 12.0),
+                pos2(card_rect.right(), card_rect.bottom() - 16.0),
+            );
+            let width_resp = ui
+                .interact(
+                    width_handle_rect,
+                    Id::new(("cat_resize_w", group.id)),
+                    Sense::click_and_drag(),
+                )
+                .on_hover_cursor(CursorIcon::ResizeHorizontal)
+                .on_hover_text("Drag to resize width · Double-click to reset");
+            let width_grip_color =
+                if matches!(active_axis, Some(ResizeAxis::Horizontal | ResizeAxis::Both)) {
+                    p.primary
+                } else if width_resp.hovered() {
+                    p.foreground
+                } else {
+                    p.border
+                };
+            paint_vertical_resize_grip(ui, clip_rect, width_handle_rect, width_grip_color);
+
+            if width_resp.double_clicked() {
+                if active_axis.is_some() {
+                    self.active_resize = None;
+                    self.last_resize_pos = None;
+                }
+                actions.push(UiAction::SetCategoryWidth {
+                    id: group.id,
+                    width: None,
+                });
+            } else if width_resp.drag_started() && self.active_drag.is_none() {
+                self.last_resize_pos = width_resp.interact_pointer_pos();
+                self.active_resize = Some(start_resize(
+                    ResizeAxis::Horizontal,
+                    &width_resp,
+                    pos2(card_rect.right(), card_rect.center().y),
+                ));
+            }
+
+            let corner_handle_rect = Rect::from_min_max(
+                pos2(card_rect.right() - 16.0, card_rect.bottom() - 16.0),
+                pos2(card_rect.right(), card_rect.bottom()),
+            );
+            let corner_resp = ui
+                .interact(
+                    corner_handle_rect,
+                    Id::new(("cat_resize_corner", group.id)),
+                    Sense::click_and_drag(),
+                )
+                .on_hover_cursor(CursorIcon::ResizeNwSe)
+                .on_hover_text("Drag to resize · Double-click to reset size");
+            let corner_grip_color = if active_axis == Some(ResizeAxis::Both) {
+                p.primary
+            } else if corner_resp.hovered() {
+                p.foreground
+            } else {
+                p.border
+            };
+            paint_corner_resize_grip(ui, clip_rect, corner_handle_rect, corner_grip_color);
+
+            if corner_resp.double_clicked() {
+                if active_axis.is_some() {
+                    self.active_resize = None;
+                    self.last_resize_pos = None;
+                }
+                actions.push(UiAction::SetCategorySize {
+                    id: group.id,
+                    width: None,
+                    height: None,
+                });
+            } else if corner_resp.drag_started() && self.active_drag.is_none() {
+                self.last_resize_pos = corner_resp.interact_pointer_pos();
+                self.active_resize = Some(start_resize(
+                    ResizeAxis::Both,
+                    &corner_resp,
+                    card_rect.max,
+                ));
+            }
+
+            (
+                Some(handle_rect),
+                Some(width_handle_rect),
+                Some(corner_handle_rect),
+            )
         };
 
         CategoryPanelRects {
@@ -1476,6 +1675,8 @@ impl ScriviApp {
             scroll_rect: scroll_avail,
             content_height: inner_scroll_out.content_size.y,
             resize_handle_rect,
+            width_resize_handle_rect,
+            corner_resize_handle_rect,
             todo_rows: todo_rows_snapshot,
         }
     }
@@ -1818,11 +2019,27 @@ impl ScriviApp {
                     kind: ConfirmKind::DeleteCategory(id),
                 });
             }
+            UiAction::SetCategoryWidth { id, width } => {
+                let Some(db) = self.db.as_mut() else {
+                    return;
+                };
+                if let Err(err) = db.set_category_width(id, width) {
+                    self.push_error(err.to_string());
+                }
+            }
             UiAction::SetCategoryHeight { id, height } => {
                 let Some(db) = self.db.as_mut() else {
                     return;
                 };
                 if let Err(err) = db.set_category_height(id, height) {
+                    self.push_error(err.to_string());
+                }
+            }
+            UiAction::SetCategorySize { id, width, height } => {
+                let Some(db) = self.db.as_mut() else {
+                    return;
+                };
+                if let Err(err) = db.set_category_size(id, width, height) {
                     self.push_error(err.to_string());
                 }
             }
@@ -2425,7 +2642,9 @@ enum UiAction {
     OpenCategoryEmojiPicker { category_id: i64, selected: String },
     OpenColorPicker { category_id: i64, selected: String },
     ConfirmDeleteCategory { id: i64, name: String },
+    SetCategoryWidth { id: i64, width: Option<i64> },
     SetCategoryHeight { id: i64, height: Option<i64> },
+    SetCategorySize { id: i64, width: Option<i64>, height: Option<i64> },
 }
 
 enum ModalResult {
@@ -2657,6 +2876,25 @@ fn paint_resize_grip(ui: &Ui, clip_rect: Rect, handle_rect: Rect, color: Color32
     ui.painter()
         .with_clip_rect(clip_rect)
         .rect_filled(grip_rect, CornerRadius::same(2), color);
+}
+
+fn paint_vertical_resize_grip(ui: &Ui, clip_rect: Rect, handle_rect: Rect, color: Color32) {
+    let grip_height = (handle_rect.height() * 0.16)
+        .clamp(28.0, 44.0)
+        .min(handle_rect.height());
+    let grip_rect = Rect::from_center_size(handle_rect.center(), vec2(3.0, grip_height));
+    ui.painter()
+        .with_clip_rect(clip_rect)
+        .rect_filled(grip_rect, CornerRadius::same(2), color);
+}
+
+fn paint_corner_resize_grip(ui: &Ui, clip_rect: Rect, handle_rect: Rect, color: Color32) {
+    let painter = ui.painter().with_clip_rect(clip_rect);
+    let r = handle_rect.right();
+    let b = handle_rect.bottom();
+    let stroke = Stroke::new(1.5_f32, color);
+    painter.line_segment([pos2(r - 11.0, b - 3.0), pos2(r - 3.0, b - 11.0)], stroke);
+    painter.line_segment([pos2(r - 7.0, b - 3.0), pos2(r - 3.0, b - 7.0)], stroke);
 }
 
 fn button_colors(
