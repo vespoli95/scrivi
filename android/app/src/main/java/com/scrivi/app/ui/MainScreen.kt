@@ -1,30 +1,47 @@
 package com.scrivi.app.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.automirrored.filled.DriveFileMove
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
@@ -49,6 +66,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -56,6 +74,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -65,8 +84,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -82,7 +105,7 @@ import com.scrivi.app.data.Todo
 import com.scrivi.app.sync.SyncState
 import kotlinx.coroutines.launch
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun MainScreen(
     themeName: String,
@@ -104,61 +127,317 @@ fun MainScreen(
     onDeleteTodo: (Long) -> Unit,
 ) {
     val palette = scriviPalette(themeName)
-    val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
+    val pagerState = rememberPagerState(pageCount = { categories.size })
 
+    var pendingJumpToLast by remember { mutableStateOf(false) }
+    LaunchedEffect(categories.size) {
+        if (pendingJumpToLast && categories.isNotEmpty()) {
+            pendingJumpToLast = false
+            pagerState.animateScrollToPage(categories.lastIndex)
+        } else if (categories.isNotEmpty() && pagerState.currentPage >= categories.size) {
+            pagerState.scrollToPage(categories.lastIndex)
+        }
+    }
+
+    val activeCategory = categories.getOrNull(pagerState.currentPage)
+    val todoDrafts = remember { mutableStateMapOf<Long, String>() }
+
+    var showAddCategoryDialog by remember { mutableStateOf(false) }
     var newCategoryName by remember { mutableStateOf("") }
     var newCategoryIcon by remember { mutableStateOf("") }
-    val todoDrafts = remember { mutableStateMapOf<Long, String>() }
 
     var emojiPickerTarget by remember { mutableStateOf<EmojiTarget?>(null) }
     var colorPickerTarget by remember { mutableStateOf<Category?>(null) }
     var deleteCategoryTarget by remember { mutableStateOf<Category?>(null) }
     var editTodoTarget by remember { mutableStateOf<Todo?>(null) }
     var deleteTodoTarget by remember { mutableStateOf<Pair<Todo, Int>?>(null) }
+    var actionSheetTodoId by remember { mutableStateOf<Long?>(null) }
 
     Scaffold(
         containerColor = palette.background,
         topBar = {
-            Column(
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(palette.background)
-                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                    .statusBarsPadding()
+                    .padding(horizontal = 14.dp, vertical = 6.dp)
+                    .testTag("top_bar"),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "scrivi",
-                        color = palette.foreground,
-                        fontSize = 22.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontStyle = FontStyle.Italic,
-                        modifier = Modifier.weight(1f),
-                    )
-                    IconButton(onClick = onRefreshSync) {
-                        val (icon, tint, desc) = when (syncState) {
-                            SyncState.Disabled -> Triple(Icons.Default.CloudOff, palette.muted, "Sync disabled")
-                            is SyncState.Idle -> Triple(Icons.Default.CloudDone, palette.primary, "Sync now")
-                            SyncState.Syncing -> Triple(Icons.Default.CloudSync, palette.primary, "Syncing")
-                            is SyncState.Error -> Triple(Icons.Default.CloudOff, Color(225, 85, 95), syncState.message)
-                        }
-                        Icon(imageVector = icon, contentDescription = desc, tint = tint)
+                Text(
+                    text = "scrivi",
+                    color = palette.foreground,
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontStyle = FontStyle.Italic,
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(onClick = onRefreshSync) {
+                    val (icon, tint, desc) = when (syncState) {
+                        SyncState.Disabled -> Triple(Icons.Default.CloudOff, palette.muted, "Sync disabled")
+                        is SyncState.Idle -> Triple(Icons.Default.CloudDone, palette.primary, "Sync now")
+                        SyncState.Syncing -> Triple(Icons.Default.CloudSync, palette.primary, "Syncing")
+                        is SyncState.Error -> Triple(Icons.Default.CloudOff, Color(225, 85, 95), syncState.message)
                     }
-                    IconButton(onClick = onOpenSettings) {
-                        Icon(
-                            imageVector = Icons.Default.Settings,
-                            contentDescription = "Settings",
-                            tint = palette.foreground,
-                        )
+                    Icon(imageVector = icon, contentDescription = desc, tint = tint)
+                }
+                IconButton(onClick = onOpenSettings) {
+                    Icon(
+                        imageVector = Icons.Default.Settings,
+                        contentDescription = "Settings",
+                        tint = palette.foreground,
+                    )
+                }
+            }
+        },
+        bottomBar = {
+            Surface(
+                color = palette.surface,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .imePadding(),
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    HorizontalDivider(color = palette.border)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        // Category switcher strip in thumb zone
+                        LazyRow(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("category_bar"),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            itemsIndexed(categories, key = { _, c -> c.id }) { index, cat ->
+                                val selected = index == pagerState.currentPage
+                                Surface(
+                                    onClick = {
+                                        scope.launch { pagerState.animateScrollToPage(index) }
+                                    },
+                                    shape = RoundedCornerShape(17.dp),
+                                    color = if (selected) {
+                                        palette.primary
+                                    } else {
+                                        categoryCardColor(cat.color, themeName)
+                                    },
+                                    border = if (selected) null else BorderStroke(1.dp, palette.border),
+                                    modifier = Modifier
+                                        .height(34.dp)
+                                        .testTag("category_chip_${cat.name}"),
+                                ) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier.padding(horizontal = 12.dp),
+                                    ) {
+                                        Text(
+                                            text = if (cat.icon.isEmpty()) cat.name else "${cat.icon} ${cat.name}",
+                                            color = if (selected) palette.onPrimary else palette.foreground,
+                                            fontSize = 13.sp,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+
+                            item(key = "add_category_chip") {
+                                Surface(
+                                    onClick = { showAddCategoryDialog = true },
+                                    shape = RoundedCornerShape(17.dp),
+                                    color = palette.button,
+                                    border = BorderStroke(1.dp, palette.border),
+                                    modifier = Modifier
+                                        .height(34.dp)
+                                        .testTag("add_category_chip"),
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(horizontal = 11.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Add,
+                                            contentDescription = "New category",
+                                            tint = palette.foreground,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Spacer(modifier = Modifier.width(3.dp))
+                                        Text(
+                                            text = "Category",
+                                            color = palette.foreground,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Medium,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // Bottom thumb-level todo composer
+                        if (activeCategory != null) {
+                            val draft = todoDrafts[activeCategory.id] ?: ""
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                CompactInputBox(
+                                    value = draft,
+                                    onValueChange = { todoDrafts[activeCategory.id] = it },
+                                    placeholder = "Add to ${activeCategory.name}...",
+                                    palette = palette,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 44.dp)
+                                        .testTag("todo_input_box"),
+                                    fieldTag = "todo_input",
+                                    onSubmit = {
+                                        if (draft.trim().isNotEmpty()) {
+                                            onAddTodo(activeCategory.id, draft)
+                                            todoDrafts[activeCategory.id] = ""
+                                        }
+                                    },
+                                )
+                                Surface(
+                                    onClick = {
+                                        if (draft.trim().isNotEmpty()) {
+                                            onAddTodo(activeCategory.id, draft)
+                                            todoDrafts[activeCategory.id] = ""
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = palette.primary,
+                                    modifier = Modifier
+                                        .size(44.dp)
+                                        .testTag("todo_add_button"),
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = Icons.Default.Add,
+                                            contentDescription = "Add todo",
+                                            tint = palette.onPrimary,
+                                            modifier = Modifier.size(22.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
+            }
+        },
+    ) { padding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding),
+        ) {
+            if (categories.isEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(24.dp),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Text(
+                        text = "No categories yet.",
+                        color = palette.foreground,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Create a category below or pair with Desktop in Settings.",
+                        color = palette.muted,
+                        fontSize = 14.sp,
+                    )
+                    Spacer(modifier = Modifier.height(16.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(
+                            onClick = { showAddCategoryDialog = true },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = palette.primary,
+                                contentColor = palette.onPrimary,
+                            ),
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("New category")
+                        }
+                        OutlinedButton(onClick = onOpenSettings) {
+                            Text("Pair phone", color = palette.foreground)
+                        }
+                    }
+                }
+            } else {
+                HorizontalPager(
+                    state = pagerState,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    pageSpacing = 10.dp,
+                    modifier = Modifier.fillMaxSize(),
+                ) { pageIndex ->
+                    val category = categories[pageIndex]
+                    val catTodos = todos.filter { it.categoryId == category.id }
+                    val topTodos = catTodos
+                        .filter { it.parentId == null }
+                        .sortedWith(compareBy<Todo> { it.position }.thenBy { it.id })
+                    val childrenByParent = catTodos
+                        .filter { it.parentId != null }
+                        .groupBy { it.parentId!! }
+                        .mapValues { (_, list) ->
+                            list.sortedWith(compareBy<Todo> { it.position }.thenBy { it.id })
+                        }
 
-                Spacer(modifier = Modifier.height(6.dp))
+                    CategoryPageCard(
+                        category = category,
+                        catIndex = pageIndex,
+                        catCount = categories.size,
+                        topTodos = topTodos,
+                        childrenByParent = childrenByParent,
+                        isRefreshing = syncState is SyncState.Syncing,
+                        onRefreshSync = onRefreshSync,
+                        themeName = themeName,
+                        palette = palette,
+                        onPickEmoji = { emojiPickerTarget = EmojiTarget.Existing(category) },
+                        onPickColor = { colorPickerTarget = category },
+                        onMoveLeft = {
+                            onMoveCategory(category.id, (pageIndex - 1).coerceAtLeast(0))
+                            scope.launch {
+                                pagerState.animateScrollToPage((pageIndex - 1).coerceAtLeast(0))
+                            }
+                        },
+                        onMoveRight = {
+                            val target = (pageIndex + 1).coerceAtMost(categories.lastIndex)
+                            onMoveCategory(category.id, target)
+                            scope.launch { pagerState.animateScrollToPage(target) }
+                        },
+                        onDeleteCategory = { deleteCategoryTarget = category },
+                        onToggleDone = onToggleTodoDone,
+                        onTogglePriority = onToggleTodoPriority,
+                        onOpenTodoActions = { todo -> actionSheetTodoId = todo.id },
+                    )
+                }
+            }
+        }
+    }
 
-                // Compact Add Category Bar
+    // Add Category dialog (opened from bottom "+ Category" pill)
+    if (showAddCategoryDialog) {
+        AlertDialog(
+            onDismissRequest = { showAddCategoryDialog = false },
+            containerColor = palette.overlay,
+            titleContentColor = palette.foreground,
+            title = { Text("New category", fontWeight = FontWeight.SemiBold) },
+            text = {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -169,165 +448,304 @@ fun MainScreen(
                         shape = RoundedCornerShape(6.dp),
                         color = palette.button,
                         border = BorderStroke(1.dp, palette.border),
-                        modifier = Modifier.size(36.dp),
+                        modifier = Modifier.size(44.dp),
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Text(
                                 text = newCategoryIcon.ifEmpty { "+" },
                                 color = palette.foreground,
-                                fontSize = if (newCategoryIcon.isEmpty()) 18.sp else 19.sp,
+                                fontSize = if (newCategoryIcon.isEmpty()) 20.sp else 22.sp,
                             )
                         }
                     }
-
-                    CompactInputBox(
+                    OutlinedTextField(
                         value = newCategoryName,
                         onValueChange = { newCategoryName = it },
-                        placeholder = "Category name (Life, Money...)",
-                        palette = palette,
+                        placeholder = { Text("Life, Money, Work...") },
+                        singleLine = true,
                         modifier = Modifier.weight(1f),
-                        onSubmit = {
-                            if (newCategoryName.trim().isNotEmpty()) {
-                                onAddCategory(newCategoryName, newCategoryIcon)
-                                newCategoryName = ""
-                                newCategoryIcon = ""
-                            }
-                        },
                     )
-
-                    Surface(
-                        onClick = {
-                            if (newCategoryName.trim().isNotEmpty()) {
-                                onAddCategory(newCategoryName, newCategoryIcon)
-                                newCategoryName = ""
-                                newCategoryIcon = ""
-                            }
-                        },
-                        shape = RoundedCornerShape(6.dp),
-                        color = palette.primary,
-                        modifier = Modifier.height(36.dp),
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 12.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Add,
-                                contentDescription = "Add category",
-                                tint = palette.onPrimary,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = "Add",
-                                color = palette.onPrimary,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Medium,
-                            )
-                        }
-                    }
                 }
-
-                if (categories.size > 1) {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    LazyRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        itemsIndexed(categories, key = { _, c -> c.id }) { index, cat ->
-                            Surface(
-                                onClick = {
-                                    scope.launch { listState.animateScrollToItem(index) }
-                                },
-                                shape = RoundedCornerShape(16.dp),
-                                color = categoryCardColor(cat.color, themeName),
-                                border = BorderStroke(1.dp, palette.border),
-                            ) {
-                                Text(
-                                    text = if (cat.icon.isEmpty()) cat.name else "${cat.icon} ${cat.name}",
-                                    color = palette.foreground,
-                                    fontSize = 13.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                )
-                            }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (newCategoryName.trim().isNotEmpty()) {
+                            pendingJumpToLast = true
+                            onAddCategory(newCategoryName, newCategoryIcon)
+                            newCategoryName = ""
+                            newCategoryIcon = ""
+                            showAddCategoryDialog = false
                         }
-                    }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = palette.primary,
+                        contentColor = palette.onPrimary,
+                    ),
+                ) {
+                    Text("Add")
                 }
-            }
-        },
-    ) { padding ->
-        PullToRefreshBox(
-            isRefreshing = syncState is SyncState.Syncing,
-            onRefresh = onRefreshSync,
+            },
+            dismissButton = {
+                TextButton(onClick = { showAddCategoryDialog = false }) {
+                    Text("Cancel", color = palette.muted)
+                }
+            },
+        )
+    }
+
+    // Thumb-reachable Bottom Sheet for Todo Actions (in-window overlay so BackHandler & screenshots work cleanly)
+    val sheetTodo = actionSheetTodoId?.let { id -> todos.firstOrNull { it.id == id } }
+    if (sheetTodo != null) {
+        BackHandler { actionSheetTodoId = null }
+        val catTodos = todos.filter { it.categoryId == sheetTodo.categoryId }
+        val topTodos = catTodos
+            .filter { it.parentId == null }
+            .sortedWith(compareBy<Todo> { it.position }.thenBy { it.id })
+        val children = catTodos.filter { it.parentId == sheetTodo.id }
+        val siblings = if (sheetTodo.parentId == null) {
+            topTodos
+        } else {
+            catTodos
+                .filter { it.parentId == sheetTodo.parentId }
+                .sortedWith(compareBy<Todo> { it.position }.thenBy { it.id })
+        }
+        val siblingIndex = siblings.indexOfFirst { it.id == sheetTodo.id }.coerceAtLeast(0)
+        val topLevelParents = topTodos.filter { it.id != sheetTodo.id }
+        val otherCategories = categories.filter { it.id != sheetTodo.categoryId }
+
+        Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(padding),
+                .background(Color.Black.copy(alpha = 0.50f))
+                .clickable(onClick = { actionSheetTodoId = null }),
+            contentAlignment = Alignment.BottomCenter,
         ) {
-            if (categories.isEmpty()) {
-                Box(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center,
+            Surface(
+                shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+                color = palette.overlay,
+                contentColor = palette.foreground,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(enabled = false) {}
+                    .navigationBarsPadding()
+                    .testTag("todo_actions_sheet"),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(top = 10.dp, bottom = 16.dp),
                 ) {
-                    Text(
-                        text = "Create a category or pair in Settings to get started.",
-                        color = palette.muted,
-                        fontSize = 15.sp,
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterHorizontally)
+                            .width(36.dp)
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(palette.border),
                     )
-                }
-            } else {
-                LazyColumn(
-                    state = listState,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier.fillMaxSize(),
-                ) {
-                    itemsIndexed(categories, key = { _, cat -> cat.id }) { catIndex, category ->
-                        val catTodos = todos.filter { it.categoryId == category.id }
-                        val topTodos = catTodos
-                            .filter { it.parentId == null }
-                            .sortedWith(compareBy<Todo> { it.position }.thenBy { it.id })
-                        val childrenByParent = catTodos
-                            .filter { it.parentId != null }
-                            .groupBy { it.parentId!! }
-                            .mapValues { (_, list) ->
-                                list.sortedWith(compareBy<Todo> { it.position }.thenBy { it.id })
-                            }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = sheetTodo.title,
+                        color = palette.foreground,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
+                    )
+                    HorizontalDivider(color = palette.border)
 
-                        CategoryCard(
-                            category = category,
-                            catIndex = catIndex,
-                            catCount = categories.size,
-                            topTodos = topTodos,
-                            childrenByParent = childrenByParent,
-                            allCategories = categories,
-                            draft = todoDrafts[category.id] ?: "",
-                            onDraftChange = { todoDrafts[category.id] = it },
-                            themeName = themeName,
-                            palette = palette,
-                            onPickEmoji = { emojiPickerTarget = EmojiTarget.Existing(category) },
-                            onPickColor = { colorPickerTarget = category },
-                            onMoveUp = { onMoveCategory(category.id, (catIndex - 1).coerceAtLeast(0)) },
-                            onMoveDown = { onMoveCategory(category.id, catIndex + 1) },
-                            onDeleteCategory = { deleteCategoryTarget = category },
-                            onAddTodo = { text ->
-                                onAddTodo(category.id, text)
-                                todoDrafts[category.id] = ""
-                            },
-                            onToggleDone = onToggleTodoDone,
-                            onTogglePriority = onToggleTodoPriority,
-                            onEditTodo = { editTodoTarget = it },
-                            onMoveTodo = onMoveTodo,
-                            onDeleteTodo = { todo ->
-                                val childCount = childrenByParent[todo.id]?.size ?: 0
-                                if (childCount > 0) {
-                                    deleteTodoTarget = todo to childCount
-                                } else {
-                                    onDeleteTodo(todo.id)
-                                }
+                    SheetActionRow(
+                        icon = Icons.Default.Edit,
+                        label = "Edit",
+                        tint = palette.foreground,
+                        onClick = {
+                            actionSheetTodoId = null
+                            editTodoTarget = sheetTodo
+                        },
+                    )
+
+                    SheetActionRow(
+                        icon = if (sheetTodo.highPriority) Icons.Filled.Flag else Icons.Outlined.Flag,
+                        label = if (sheetTodo.highPriority) "Remove high priority" else "Mark as high priority",
+                        tint = if (sheetTodo.highPriority) {
+                            priorityHighlightColors(themeName).icon
+                        } else {
+                            palette.foreground
+                        },
+                        onClick = {
+                            actionSheetTodoId = null
+                            onToggleTodoPriority(sheetTodo.id, !sheetTodo.highPriority)
+                        },
+                    )
+
+                    if (siblingIndex > 0) {
+                        SheetActionRow(
+                            icon = Icons.Default.ArrowUpward,
+                            label = "Move up",
+                            tint = palette.foreground,
+                            onClick = {
+                                actionSheetTodoId = null
+                                onMoveTodo(
+                                    sheetTodo.id,
+                                    sheetTodo.categoryId,
+                                    sheetTodo.parentId,
+                                    siblingIndex - 1
+                                )
                             },
                         )
                     }
+
+                    if (siblingIndex + 1 < siblings.size) {
+                        SheetActionRow(
+                            icon = Icons.Default.ArrowDownward,
+                            label = "Move down",
+                            tint = palette.foreground,
+                            onClick = {
+                                actionSheetTodoId = null
+                                onMoveTodo(
+                                    sheetTodo.id,
+                                    sheetTodo.categoryId,
+                                    sheetTodo.parentId,
+                                    siblingIndex + 1
+                                )
+                            },
+                        )
+                    }
+
+                    if (sheetTodo.parentId != null) {
+                        SheetActionRow(
+                            icon = Icons.Default.ArrowUpward,
+                            label = "Un-nest to top level",
+                            tint = palette.foreground,
+                            onClick = {
+                                actionSheetTodoId = null
+                                onMoveTodo(sheetTodo.id, sheetTodo.categoryId, null, topTodos.size)
+                            },
+                        )
+                    } else if (children.isEmpty() && topLevelParents.isNotEmpty()) {
+                        HorizontalDivider(
+                            color = palette.border,
+                            modifier = Modifier.padding(vertical = 4.dp)
+                        )
+                        Text(
+                            text = "Nest under",
+                            color = palette.muted,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+                        )
+                        FlowRow(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 20.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            for (parent in topLevelParents.take(8)) {
+                                Surface(
+                                    onClick = {
+                                        actionSheetTodoId = null
+                                        onMoveTodo(sheetTodo.id, sheetTodo.categoryId, parent.id, 0)
+                                    },
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = palette.button,
+                                    border = BorderStroke(1.dp, palette.border),
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.SubdirectoryArrowRight,
+                                            contentDescription = null,
+                                            tint = palette.muted,
+                                            modifier = Modifier.size(15.dp),
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = parent.title,
+                                            color = palette.foreground,
+                                            fontSize = 13.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (otherCategories.isNotEmpty()) {
+                        HorizontalDivider(
+                            color = palette.border,
+                            modifier = Modifier.padding(vertical = 4.dp)
+                        )
+                        Text(
+                            text = "Move to category",
+                            color = palette.muted,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+                        )
+                        FlowRow(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 20.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            for (targetCat in otherCategories) {
+                                Surface(
+                                    onClick = {
+                                        actionSheetTodoId = null
+                                        onMoveTodo(sheetTodo.id, targetCat.id, null, 0)
+                                    },
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = categoryCardColor(targetCat.color, themeName),
+                                    border = BorderStroke(1.dp, palette.border),
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.DriveFileMove,
+                                            contentDescription = null,
+                                            tint = palette.muted,
+                                            modifier = Modifier.size(15.dp),
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = if (targetCat.icon.isEmpty()) targetCat.name else "${targetCat.icon} ${targetCat.name}",
+                                            color = palette.foreground,
+                                            fontSize = 13.sp,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(
+                        color = palette.border,
+                        modifier = Modifier.padding(vertical = 4.dp)
+                    )
+                    SheetActionRow(
+                        icon = Icons.Default.Delete,
+                        label = "Delete",
+                        tint = Color(225, 85, 95),
+                        onClick = {
+                            actionSheetTodoId = null
+                            if (children.isNotEmpty()) {
+                                deleteTodoTarget = sheetTodo to children.size
+                            } else {
+                                onDeleteTodo(sheetTodo.id)
+                            }
+                        },
+                    )
                 }
             }
         }
@@ -479,45 +897,80 @@ fun MainScreen(
         )
     }
 
-    // Edit todo dialog
+    // Edit todo dialog (in-window themed dialog)
     editTodoTarget?.let { todo ->
+        BackHandler { editTodoTarget = null }
         var draft by remember(todo.id) { mutableStateOf(todo.title) }
-        AlertDialog(
-            onDismissRequest = { editTodoTarget = null },
-            containerColor = palette.overlay,
-            titleContentColor = palette.foreground,
-            title = { Text("Edit todo", fontWeight = FontWeight.SemiBold) },
-            text = {
-                OutlinedTextField(
-                    value = draft,
-                    onValueChange = { draft = it },
-                    minLines = 3,
-                    maxLines = 6,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        if (draft.trim().isNotEmpty()) {
-                            onEditTodo(todo.id, draft)
-                            editTodoTarget = null
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.50f))
+                .clickable(onClick = { editTodoTarget = null })
+                .imePadding()
+                .padding(24.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = palette.overlay,
+                border = BorderStroke(1.dp, palette.border),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(enabled = false) {},
+            ) {
+                Column(modifier = Modifier.padding(20.dp)) {
+                    Text(
+                        text = "Edit todo",
+                        color = palette.foreground,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(palette.input)
+                            .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                            .padding(12.dp),
+                    ) {
+                        BasicTextField(
+                            value = draft,
+                            onValueChange = { draft = it },
+                            textStyle = TextStyle(color = palette.foreground, fontSize = 15.sp),
+                            cursorBrush = SolidColor(palette.primary),
+                            minLines = 3,
+                            maxLines = 6,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(16.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        TextButton(onClick = { editTodoTarget = null }) {
+                            Text("Cancel", color = palette.muted)
                         }
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = palette.primary,
-                        contentColor = palette.onPrimary,
-                    ),
-                ) {
-                    Text("Save")
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Button(
+                            onClick = {
+                                if (draft.trim().isNotEmpty()) {
+                                    onEditTodo(todo.id, draft)
+                                    editTodoTarget = null
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = palette.primary,
+                                contentColor = palette.onPrimary,
+                            ),
+                        ) {
+                            Text("Save")
+                        }
+                    }
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = { editTodoTarget = null }) {
-                    Text("Cancel", color = palette.muted)
-                }
-            },
-        )
+            }
+        }
     }
 
     // Delete parent todo confirmation
@@ -559,20 +1012,54 @@ private sealed class EmojiTarget {
 }
 
 @Composable
+private fun SheetActionRow(
+    icon: ImageVector,
+    label: String,
+    tint: Color,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 20.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = tint,
+            modifier = Modifier.size(20.dp),
+        )
+        Spacer(modifier = Modifier.width(14.dp))
+        Text(
+            text = label,
+            color = tint,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Medium,
+        )
+    }
+}
+
+@Composable
 private fun CompactInputBox(
     value: String,
     onValueChange: (String) -> Unit,
     placeholder: String,
     palette: ScriviPalette,
     modifier: Modifier = Modifier,
+    fieldTag: String? = null,
     onSubmit: () -> Unit,
 ) {
+    val focusRequester = remember { FocusRequester() }
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(6.dp))
+            .clip(RoundedCornerShape(8.dp))
             .background(palette.input)
-            .border(1.dp, palette.border, RoundedCornerShape(6.dp))
-            .padding(horizontal = 10.dp, vertical = 7.dp),
+            .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+            .clickable { focusRequester.requestFocus() }
+            .padding(horizontal = 12.dp, vertical = 10.dp),
         contentAlignment = Alignment.CenterStart,
     ) {
         if (value.isEmpty()) {
@@ -592,97 +1079,92 @@ private fun CompactInputBox(
             cursorBrush = SolidColor(palette.primary),
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
             keyboardActions = KeyboardActions(onDone = { onSubmit() }),
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .focusRequester(focusRequester)
+                .then(if (fieldTag != null) Modifier.testTag(fieldTag) else Modifier),
         )
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun CategoryCard(
+private fun CategoryPageCard(
     category: Category,
     catIndex: Int,
     catCount: Int,
     topTodos: List<Todo>,
     childrenByParent: Map<Long, List<Todo>>,
-    allCategories: List<Category>,
-    draft: String,
-    onDraftChange: (String) -> Unit,
+    isRefreshing: Boolean,
+    onRefreshSync: () -> Unit,
     themeName: String,
     palette: ScriviPalette,
     onPickEmoji: () -> Unit,
     onPickColor: () -> Unit,
-    onMoveUp: () -> Unit,
-    onMoveDown: () -> Unit,
+    onMoveLeft: () -> Unit,
+    onMoveRight: () -> Unit,
     onDeleteCategory: () -> Unit,
-    onAddTodo: (String) -> Unit,
     onToggleDone: (Long, Boolean) -> Unit,
     onTogglePriority: (Long, Boolean) -> Unit,
-    onEditTodo: (Todo) -> Unit,
-    onMoveTodo: (Long, Long, Long?, Int) -> Unit,
-    onDeleteTodo: (Todo) -> Unit,
+    onOpenTodoActions: (Todo) -> Unit,
 ) {
     val fill = categoryCardColor(category.color, themeName)
     var menuExpanded by remember { mutableStateOf(false) }
 
     Surface(
-        shape = RoundedCornerShape(10.dp),
+        shape = RoundedCornerShape(12.dp),
         color = fill,
         border = BorderStroke(1.dp, palette.border),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxSize(),
     ) {
-        Column(modifier = Modifier.padding(12.dp)) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Compact category card header
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Surface(
                     onClick = onPickEmoji,
-                    shape = RoundedCornerShape(6.dp),
+                    shape = RoundedCornerShape(8.dp),
                     color = palette.button,
                     border = BorderStroke(1.dp, palette.border),
-                    modifier = Modifier.size(34.dp),
+                    modifier = Modifier.size(36.dp),
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Text(
                             text = category.icon.ifEmpty { "+" },
                             color = palette.foreground,
-                            fontSize = if (category.icon.isEmpty()) 17.sp else 18.sp,
+                            fontSize = if (category.icon.isEmpty()) 18.sp else 19.sp,
                         )
                     }
                 }
-                Spacer(modifier = Modifier.width(8.dp))
+                Spacer(modifier = Modifier.width(10.dp))
                 Text(
                     text = category.name,
                     color = palette.foreground,
-                    fontSize = 18.sp,
+                    fontSize = 19.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                IconButton(onClick = onPickColor, modifier = Modifier.size(32.dp)) {
+                IconButton(onClick = onPickColor, modifier = Modifier.size(36.dp)) {
                     Icon(
                         imageVector = Icons.Default.Palette,
                         contentDescription = "Category color",
                         tint = palette.muted,
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
-                IconButton(onClick = onDeleteCategory, modifier = Modifier.size(32.dp)) {
-                    Icon(
-                        imageVector = Icons.Default.Delete,
-                        contentDescription = "Delete category",
-                        tint = palette.muted,
-                        modifier = Modifier.size(18.dp),
+                        modifier = Modifier.size(20.dp),
                     )
                 }
                 Box {
-                    IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(32.dp)) {
+                    IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(36.dp)) {
                         Icon(
                             imageVector = Icons.Default.MoreVert,
-                            contentDescription = "Category order",
+                            contentDescription = "Category options",
                             tint = palette.muted,
-                            modifier = Modifier.size(18.dp),
+                            modifier = Modifier.size(20.dp),
                         )
                     }
                     DropdownMenu(
@@ -690,114 +1172,93 @@ private fun CategoryCard(
                         onDismissRequest = { menuExpanded = false },
                     ) {
                         DropdownMenuItem(
-                            text = { Text("Move up") },
+                            text = { Text("Move left") },
                             enabled = catIndex > 0,
-                            leadingIcon = { Icon(Icons.Default.ArrowUpward, null) },
+                            leadingIcon = { Icon(Icons.AutoMirrored.Filled.ArrowBack, null) },
                             onClick = {
                                 menuExpanded = false
-                                onMoveUp()
+                                onMoveLeft()
                             },
                         )
                         DropdownMenuItem(
-                            text = { Text("Move down") },
+                            text = { Text("Move right") },
                             enabled = catIndex + 1 < catCount,
-                            leadingIcon = { Icon(Icons.Default.ArrowDownward, null) },
+                            leadingIcon = { Icon(Icons.AutoMirrored.Filled.ArrowForward, null) },
                             onClick = {
                                 menuExpanded = false
-                                onMoveDown()
+                                onMoveRight()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Delete category", color = Color(225, 85, 95)) },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Default.Delete,
+                                    null,
+                                    tint = Color(225, 85, 95),
+                                )
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onDeleteCategory()
                             },
                         )
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.height(6.dp))
             HorizontalDivider(color = palette.border)
-            Spacer(modifier = Modifier.height(8.dp))
 
-            // Compact 1-line Todo Entry
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            PullToRefreshBox(
+                isRefreshing = isRefreshing,
+                onRefresh = onRefreshSync,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
             ) {
-                CompactInputBox(
-                    value = draft,
-                    onValueChange = onDraftChange,
-                    placeholder = "What needs doing?",
-                    palette = palette,
-                    modifier = Modifier.weight(1f),
-                    onSubmit = {
-                        if (draft.trim().isNotEmpty()) onAddTodo(draft)
-                    },
-                )
-                Surface(
-                    onClick = {
-                        if (draft.trim().isNotEmpty()) onAddTodo(draft)
-                    },
-                    shape = RoundedCornerShape(6.dp),
-                    color = palette.primary,
-                    modifier = Modifier.size(34.dp),
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Default.Add,
-                            contentDescription = "Add todo",
-                            tint = palette.onPrimary,
-                            modifier = Modifier.size(18.dp),
+                if (topTodos.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(20.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "No todos yet. Add one below.",
+                            color = palette.muted,
+                            fontSize = 15.sp,
                         )
                     }
-                }
-            }
+                } else {
+                    val flatRows = remember(topTodos, childrenByParent) {
+                        buildList {
+                            for (parent in topTodos) {
+                                val children = childrenByParent[parent.id].orEmpty()
+                                add(FlatTodoRow(parent, isChild = false, hasChildren = children.isNotEmpty()))
+                                for (child in children) {
+                                    add(FlatTodoRow(child, isChild = true, hasChildren = false))
+                                }
+                            }
+                        }
+                    }
 
-            Spacer(modifier = Modifier.height(8.dp))
-
-            if (topTodos.isEmpty()) {
-                Text(
-                    text = "No todos yet. Add one above.",
-                    color = palette.muted,
-                    fontSize = 14.sp,
-                )
-            } else {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    topTodos.forEachIndexed { topIdx, item ->
-                        val children = childrenByParent[item.id].orEmpty()
-                        TodoRowItem(
-                            item = item,
-                            indentDp = 0,
-                            hasChildren = children.isNotEmpty(),
-                            siblingIndex = topIdx,
-                            siblingCount = topTodos.size,
-                            topLevelParents = topTodos.filter { it.id != item.id },
-                            allCategories = allCategories,
-                            themeName = themeName,
-                            palette = palette,
-                            onToggleDone = { onToggleDone(item.id, !item.done) },
-                            onTogglePriority = { onTogglePriority(item.id, !item.highPriority) },
-                            onEdit = { onEditTodo(item) },
-                            onMove = { targetCatId, targetParentId, targetPos ->
-                                onMoveTodo(item.id, targetCatId, targetParentId, targetPos)
-                            },
-                            onDelete = { onDeleteTodo(item) },
-                        )
-                        children.forEachIndexed { childIdx, child ->
+                    LazyColumn(
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
+                        itemsIndexed(flatRows, key = { _, row -> row.todo.id }) { _, row ->
                             TodoRowItem(
-                                item = child,
-                                indentDp = 24,
-                                hasChildren = false,
-                                siblingIndex = childIdx,
-                                siblingCount = children.size,
-                                topLevelParents = topTodos,
-                                allCategories = allCategories,
+                                item = row.todo,
+                                isChild = row.isChild,
+                                hasChildren = row.hasChildren,
                                 themeName = themeName,
                                 palette = palette,
-                                onToggleDone = { onToggleDone(child.id, !child.done) },
-                                onTogglePriority = { onTogglePriority(child.id, !child.highPriority) },
-                                onEdit = { onEditTodo(child) },
-                                onMove = { targetCatId, targetParentId, targetPos ->
-                                    onMoveTodo(child.id, targetCatId, targetParentId, targetPos)
+                                onToggleDone = { onToggleDone(row.todo.id, !row.todo.done) },
+                                onTogglePriority = {
+                                    onTogglePriority(row.todo.id, !row.todo.highPriority)
                                 },
-                                onDelete = { onDeleteTodo(child) },
+                                onOpenActions = { onOpenTodoActions(row.todo) },
                             )
                         }
                     }
@@ -807,26 +1268,25 @@ private fun CategoryCard(
     }
 }
 
+private data class FlatTodoRow(
+    val todo: Todo,
+    val isChild: Boolean,
+    val hasChildren: Boolean,
+)
+
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun TodoRowItem(
     item: Todo,
-    indentDp: Int,
+    isChild: Boolean,
     hasChildren: Boolean,
-    siblingIndex: Int,
-    siblingCount: Int,
-    topLevelParents: List<Todo>,
-    allCategories: List<Category>,
     themeName: String,
     palette: ScriviPalette,
     onToggleDone: () -> Unit,
     onTogglePriority: () -> Unit,
-    onEdit: () -> Unit,
-    onMove: (Long, Long?, Int) -> Unit,
-    onDelete: () -> Unit,
+    onOpenActions: () -> Unit,
 ) {
     val highlight = priorityHighlightColors(themeName)
-    var menuExpanded by remember { mutableStateOf(false) }
-
     val rowBg = when {
         item.highPriority -> highlight.fill
         hasChildren -> palette.foreground.copy(alpha = 0.07f)
@@ -834,145 +1294,111 @@ private fun TodoRowItem(
     }
     val rowBorder = if (item.highPriority) BorderStroke(1.dp, highlight.border) else null
 
-    Surface(
-        shape = RoundedCornerShape(6.dp),
-        color = rowBg,
-        border = rowBorder,
+    Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(start = indentDp.dp),
+            .height(IntrinsicSize.Min),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 6.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+        if (isChild) {
             Box(
                 modifier = Modifier
-                    .size(22.dp)
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(if (item.done) palette.primary else palette.input)
-                    .border(
-                        width = 1.5.dp,
-                        color = if (item.done) palette.primary else palette.border,
-                        shape = RoundedCornerShape(4.dp),
-                    )
-                    .clickable(onClick = onToggleDone),
+                    .width(24.dp)
+                    .fillMaxHeight(),
                 contentAlignment = Alignment.Center,
             ) {
-                if (item.done) {
-                    Icon(
-                        imageVector = Icons.Default.Check,
-                        contentDescription = "Done",
-                        tint = palette.onPrimary,
-                        modifier = Modifier.size(15.dp),
-                    )
-                }
+                Box(
+                    modifier = Modifier
+                        .width(1.5.dp)
+                        .fillMaxHeight()
+                        .background(palette.border)
+                )
             }
+        }
 
-            Spacer(modifier = Modifier.width(8.dp))
-
-            Text(
-                text = item.title,
-                color = if (item.done) palette.muted else palette.foreground,
-                fontSize = 15.sp,
-                textDecoration = if (item.done) TextDecoration.LineThrough else TextDecoration.None,
+        Surface(
+            shape = RoundedCornerShape(8.dp),
+            color = rowBg,
+            border = rowBorder,
+            modifier = Modifier
+                .weight(1f)
+                .clip(RoundedCornerShape(8.dp))
+                .combinedClickable(
+                    onClick = onToggleDone,
+                    onLongClick = onOpenActions,
+                )
+                .testTag("todo_row_${item.title}"),
+        ) {
+            Row(
                 modifier = Modifier
-                    .weight(1f)
-                    .clickable(onClick = onToggleDone)
-                    .padding(vertical = 2.dp),
-            )
-
-            IconButton(onClick = onTogglePriority, modifier = Modifier.size(28.dp)) {
-                Icon(
-                    imageVector = if (item.highPriority) Icons.Filled.Flag else Icons.Outlined.Flag,
-                    contentDescription = "Priority",
-                    tint = if (item.highPriority) highlight.icon else palette.muted,
-                    modifier = Modifier.size(17.dp),
-                )
-            }
-
-            IconButton(onClick = onEdit, modifier = Modifier.size(28.dp)) {
-                Icon(
-                    imageVector = Icons.Default.Edit,
-                    contentDescription = "Edit todo",
-                    tint = palette.muted,
-                    modifier = Modifier.size(17.dp),
-                )
-            }
-
-            IconButton(onClick = onDelete, modifier = Modifier.size(28.dp)) {
-                Icon(
-                    imageVector = Icons.Default.Delete,
-                    contentDescription = "Delete todo",
-                    tint = palette.muted,
-                    modifier = Modifier.size(17.dp),
-                )
-            }
-
-            Box {
-                IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(28.dp)) {
-                    Icon(
-                        imageVector = Icons.Default.MoreVert,
-                        contentDescription = "More actions",
-                        tint = palette.muted,
-                        modifier = Modifier.size(17.dp),
-                    )
-                }
-                DropdownMenu(
-                    expanded = menuExpanded,
-                    onDismissRequest = { menuExpanded = false },
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clickable(onClick = onToggleDone),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    if (siblingIndex > 0) {
-                        DropdownMenuItem(
-                            text = { Text("Move up") },
-                            leadingIcon = { Icon(Icons.Default.ArrowUpward, null) },
-                            onClick = {
-                                menuExpanded = false
-                                onMove(item.categoryId, item.parentId, siblingIndex - 1)
-                            },
-                        )
-                    }
-                    if (siblingIndex + 1 < siblingCount) {
-                        DropdownMenuItem(
-                            text = { Text("Move down") },
-                            leadingIcon = { Icon(Icons.Default.ArrowDownward, null) },
-                            onClick = {
-                                menuExpanded = false
-                                onMove(item.categoryId, item.parentId, siblingIndex + 1)
-                            },
-                        )
-                    }
-                    if (item.parentId != null) {
-                        DropdownMenuItem(
-                            text = { Text("Un-nest to top level") },
-                            onClick = {
-                                menuExpanded = false
-                                onMove(item.categoryId, null, topLevelParents.size)
-                            },
-                        )
-                    } else if (!hasChildren && topLevelParents.isNotEmpty()) {
-                        for (parent in topLevelParents.take(6)) {
-                            DropdownMenuItem(
-                                text = { Text("Nest under \"${parent.title}\"") },
-                                leadingIcon = { Icon(Icons.Default.SubdirectoryArrowRight, null) },
-                                onClick = {
-                                    menuExpanded = false
-                                    onMove(item.categoryId, parent.id, 0)
-                                },
+                    Box(
+                        modifier = Modifier
+                            .size(22.dp)
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(if (item.done) palette.primary else palette.input)
+                            .border(
+                                width = 1.5.dp,
+                                color = if (item.done) palette.primary else palette.border,
+                                shape = RoundedCornerShape(5.dp),
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (item.done) {
+                            Icon(
+                                imageVector = Icons.Default.Check,
+                                contentDescription = "Done",
+                                tint = palette.onPrimary,
+                                modifier = Modifier.size(15.dp),
                             )
                         }
                     }
-                    for (otherCat in allCategories.filter { it.id != item.categoryId }) {
-                        DropdownMenuItem(
-                            text = { Text("Move to ${otherCat.name}") },
-                            onClick = {
-                                menuExpanded = false
-                                onMove(otherCat.id, null, 0)
-                            },
-                        )
-                    }
+                }
+
+                Spacer(modifier = Modifier.width(4.dp))
+
+                Text(
+                    text = item.title,
+                    color = if (item.done) palette.muted else palette.foreground,
+                    fontSize = 16.sp,
+                    textDecoration = if (item.done) TextDecoration.LineThrough else TextDecoration.None,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(vertical = 8.dp),
+                )
+
+                IconButton(
+                    onClick = onTogglePriority,
+                    modifier = Modifier.size(38.dp),
+                ) {
+                    Icon(
+                        imageVector = if (item.highPriority) Icons.Filled.Flag else Icons.Outlined.Flag,
+                        contentDescription = "Priority",
+                        tint = if (item.highPriority) highlight.icon else palette.muted,
+                        modifier = Modifier.size(19.dp),
+                    )
+                }
+
+                IconButton(
+                    onClick = onOpenActions,
+                    modifier = Modifier
+                        .size(38.dp)
+                        .testTag("todo_menu_${item.title}"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.MoreVert,
+                        contentDescription = "Todo actions",
+                        tint = palette.muted,
+                        modifier = Modifier.size(19.dp),
+                    )
                 }
             }
         }
