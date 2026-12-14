@@ -125,12 +125,9 @@ jobs:
             export SCRIVI_KEYSTORE_PASSWORD="$ANDROID_KEYSTORE_PASSWORD"
             export SCRIVI_KEY_ALIAS="$ANDROID_KEY_ALIAS"
             export SCRIVI_KEY_PASSWORD="$ANDROID_KEY_PASSWORD"
-            ./gradlew assembleRelease --no-daemon
-            APK_SRC="app/build/outputs/apk/release/app-release.apk"
-          else
-            ./gradlew assembleDebug --no-daemon
-            APK_SRC="app/build/outputs/apk/debug/app-debug.apk"
           fi
+          ./gradlew assembleRelease --no-daemon
+          APK_SRC="app/build/outputs/apk/release/app-release.apk"
           mkdir -p ../build-android
           APK_DST="../build-android/scrivi-${BUILD_VERSION}-android.apk"
           cp "$APK_SRC" "$APK_DST"

@@ -52,12 +52,15 @@ private data class GistResponse(
 
 class GistSyncClient(
     private val apiBase: String = DEFAULT_GITHUB_API_BASE,
-    private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
-        .writeTimeout(25, TimeUnit.SECONDS)
-        .build(),
+    client: OkHttpClient? = null,
 ) {
+    private val httpClient: OkHttpClient by lazy {
+        client ?: OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
+            .writeTimeout(25, TimeUnit.SECONDS)
+            .build()
+    }
     private val json = Json {
         ignoreUnknownKeys = true
         prettyPrint = true
@@ -96,7 +99,7 @@ class GistSyncClient(
             .post(bodyText.toRequestBody(mediaType))
             .build()
 
-        client.newCall(req).execute().use { resp ->
+        httpClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
                 throw IOException(formatHttpError("Create sync Gist", resp.code))
             }
@@ -119,7 +122,7 @@ class GistSyncClient(
         if (!etag.isNullOrBlank()) {
             builder.header("If-None-Match", etag)
         }
-        client.newCall(builder.build()).execute().use { resp ->
+        httpClient.newCall(builder.build()).execute().use { resp ->
             if (resp.code == 304) {
                 return FetchGistResult.NotModified
             }
@@ -140,7 +143,7 @@ class GistSyncClient(
                     .header("User-Agent", "scrivi-android/${BuildConfig.APP_VERSION}")
                     .get()
                     .build()
-                client.newCall(rawReq).execute().use { rawResp ->
+                httpClient.newCall(rawReq).execute().use { rawResp ->
                     if (!rawResp.isSuccessful) {
                         throw IOException(formatHttpError("Fetch raw sync file", rawResp.code))
                     }
@@ -177,7 +180,7 @@ class GistSyncClient(
             .patch(bodyText.toRequestBody(mediaType))
             .build()
 
-        client.newCall(req).execute().use { resp ->
+        httpClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
                 throw IOException(formatHttpError("Upload sync Gist", resp.code))
             }

@@ -7,6 +7,12 @@ import android.database.sqlite.SQLiteOpenHelper
 import com.scrivi.app.sync.canonicalizeSnapshot
 import java.util.UUID
 
+data class DbSnapshot(
+    val themeName: String,
+    val categories: List<Category>,
+    val todos: List<Todo>,
+)
+
 class ScriviDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION) {
 
     @Volatile
@@ -17,6 +23,7 @@ class ScriviDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
 
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
+        db.enableWriteAheadLogging()
         db.setForeignKeyConstraintsEnabled(true)
     }
 
@@ -69,6 +76,8 @@ class ScriviDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
             )
             """.trimIndent()
         )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_todos_category_pos ON todos(category_id, position, id)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_todos_parent_pos ON todos(parent_id, position, id)")
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -83,6 +92,13 @@ class ScriviDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
     }
 
     fun localRevision(): Long = localRevision
+
+    @Synchronized
+    fun loadUiSnapshot(): DbSnapshot = DbSnapshot(
+        themeName = appTheme(),
+        categories = listCategories(),
+        todos = listTodos(),
+    )
 
     @Synchronized
     fun appTheme(): String {
@@ -282,8 +298,13 @@ class ScriviDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
     fun addTodo(title: String, categoryId: Long): Long {
         val trimmed = title.trim()
         require(trimmed.isNotEmpty()) { "Enter a todo first" }
-        val topSiblings = listTodos().filter { it.categoryId == categoryId && it.parentId == null }
-        val position = topSiblings.maxOfOrNull { it.position + 1 } ?: 0L
+        val db = writableDatabase
+        val position = db.rawQuery(
+            "SELECT COALESCE(MAX(position), -1) + 1 FROM todos WHERE category_id = ? AND parent_id IS NULL",
+            arrayOf(categoryId.toString())
+        ).use { c ->
+            if (c.moveToFirst()) c.getLong(0) else 0L
+        }
         val syncId = UUID.randomUUID().toString()
         val now = nextTimestampMs()
         val cv = ContentValues().apply {
@@ -296,7 +317,7 @@ class ScriviDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
             put("sync_id", syncId)
             put("updated_at", now)
         }
-        val id = writableDatabase.insertOrThrow("todos", null, cv)
+        val id = db.insertOrThrow("todos", null, cv)
         localRevision++
         return id
     }
@@ -652,6 +673,6 @@ class ScriviDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
 
     companion object {
         private const val DB_NAME = "scrivi.sqlite"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
     }
 }

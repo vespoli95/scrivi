@@ -1,5 +1,6 @@
 package com.scrivi.app.sync
 
+import androidx.compose.runtime.Immutable
 import com.scrivi.app.data.ScriviDb
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -14,6 +15,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
+@Immutable
 sealed class SyncState {
     data object Disabled : SyncState()
     data class Idle(val lastSyncedMs: Long?) : SyncState()
@@ -29,23 +31,34 @@ class SyncManager(
     private val onDataChanged: () -> Unit,
 ) {
     private val syncMutex = Mutex()
-    private val _state = MutableStateFlow(initialState())
+    private val _state = MutableStateFlow<SyncState>(SyncState.Disabled)
     val state: StateFlow<SyncState> = _state.asStateFlow()
+
+    private val _credentialsState = MutableStateFlow<SyncCredentials?>(null)
+    val credentialsState: StateFlow<SyncCredentials?> = _credentialsState.asStateFlow()
 
     private var debounceJob: Job? = null
     private var pollJob: Job? = null
 
-    private fun initialState(): SyncState =
-        if (credentials.load() != null) SyncState.Idle(null) else SyncState.Disabled
+    suspend fun initialize() {
+        val loaded = withContext(Dispatchers.IO) {
+            credentials.warmUp()
+            credentials.load()
+        }
+        _credentialsState.value = loaded
+        if (loaded != null && _state.value == SyncState.Disabled) {
+            _state.value = SyncState.Idle(null)
+        }
+    }
 
-    fun currentCredentials(): SyncCredentials? = credentials.load()
+    fun currentCredentials(): SyncCredentials? = _credentialsState.value
 
     fun startForegroundPolling() {
         if (pollJob?.isActive == true) return
         pollJob = scope.launch {
             while (isActive) {
                 delay(30_000L)
-                if (credentials.load() != null) {
+                if (_credentialsState.value != null) {
                     syncNow(forcePush = false)
                 }
             }
@@ -58,7 +71,7 @@ class SyncManager(
     }
 
     fun schedulePushAfterEdit() {
-        if (credentials.load() == null) return
+        if (_credentialsState.value == null) return
         debounceJob?.cancel()
         debounceJob = scope.launch {
             delay(2_000L)
@@ -86,9 +99,9 @@ class SyncManager(
             syncMutex.withLock {
                 _state.value = SyncState.Syncing
                 try {
-                    val (resolvedGistId, merged, etag) = withContext(Dispatchers.IO) {
+                    val (resolvedCreds, changed) = withContext(Dispatchers.IO) {
                         val local = db.exportSyncSnapshot()
-                        if (cleanGist != null) {
+                        val (resolvedGistId, merged, etag) = if (cleanGist != null) {
                             when (val fetched = client.fetchSyncGist(cleanToken, cleanGist, null)) {
                                 is FetchGistResult.Updated -> {
                                     val m = mergeSnapshots(local, fetched.snapshot)
@@ -105,14 +118,19 @@ class SyncManager(
                             val (newId, createdEtag) = client.createSyncGist(cleanToken, local)
                             Triple(newId, local, createdEtag)
                         }
+                        val savedCreds = SyncCredentials(cleanToken, resolvedGistId)
+                        credentials.save(savedCreds, etag)
+                        val applied = db.applySyncSnapshot(merged)
+                        savedCreds to applied
                     }
-                    credentials.save(SyncCredentials(cleanToken, resolvedGistId), etag)
-                    val changed = withContext(Dispatchers.IO) { db.applySyncSnapshot(merged) }
+                    _credentialsState.value = resolvedCreds
                     _state.value = SyncState.Idle(System.currentTimeMillis())
                     if (changed) onDataChanged()
                 } catch (e: Exception) {
+                    val existing = withContext(Dispatchers.IO) { credentials.load() }
+                    _credentialsState.value = existing
                     val msg = e.message ?: "Failed to configure sync"
-                    _state.value = if (credentials.load() != null) {
+                    _state.value = if (existing != null) {
                         SyncState.Error(msg)
                     } else {
                         SyncState.Disabled
@@ -124,18 +142,22 @@ class SyncManager(
     }
 
     fun syncNow(forcePush: Boolean = false) {
-        val creds = credentials.load() ?: run {
-            _state.value = SyncState.Disabled
-            return
-        }
         scope.launch {
             syncMutex.withLock {
+                val creds = withContext(Dispatchers.IO) { credentials.load() }
+                _credentialsState.value = creds
+                if (creds == null) {
+                    _state.value = SyncState.Disabled
+                    return@withLock
+                }
                 _state.value = SyncState.Syncing
                 try {
-                    val (changed, newEtag) = withContext(Dispatchers.IO) {
+                    val changed = withContext(Dispatchers.IO) {
                         val local = db.exportSyncSnapshot()
                         val etag = credentials.etag()
-                        when (val fetched = client.fetchSyncGist(creds.token, creds.gistId, etag)) {
+                        val (applied, newEtag) = when (
+                            val fetched = client.fetchSyncGist(creds.token, creds.gistId, etag)
+                        ) {
                             FetchGistResult.NotModified -> {
                                 if (forcePush) {
                                     val patchEtag = client.updateSyncGist(creds.token, creds.gistId, local)
@@ -151,13 +173,14 @@ class SyncManager(
                                 } else {
                                     fetched.etag
                                 }
-                                val applied = db.applySyncSnapshot(merged)
-                                applied to finalEtag
+                                val snapshotApplied = db.applySyncSnapshot(merged)
+                                snapshotApplied to finalEtag
                             }
                         }
-                    }
-                    if (newEtag != credentials.etag()) {
-                        credentials.setEtag(newEtag)
+                        if (newEtag != etag) {
+                            credentials.setEtag(newEtag)
+                        }
+                        applied
                     }
                     _state.value = SyncState.Idle(System.currentTimeMillis())
                     if (changed) onDataChanged()
@@ -170,7 +193,14 @@ class SyncManager(
 
     fun disconnect() {
         debounceJob?.cancel()
-        credentials.clear()
+        _credentialsState.value = null
         _state.value = SyncState.Disabled
+        scope.launch {
+            syncMutex.withLock {
+                withContext(Dispatchers.IO) { credentials.clear() }
+                _credentialsState.value = null
+                _state.value = SyncState.Disabled
+            }
+        }
     }
 }

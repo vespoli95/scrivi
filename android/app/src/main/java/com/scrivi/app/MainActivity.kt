@@ -6,6 +6,9 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -13,16 +16,18 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.lifecycleScope
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import com.scrivi.app.data.Category
 import com.scrivi.app.data.ScriviDb
+import com.scrivi.app.data.Todo
 import com.scrivi.app.sync.SecureCredentials
 import com.scrivi.app.sync.SyncManager
 import com.scrivi.app.ui.MainScreen
@@ -30,15 +35,28 @@ import com.scrivi.app.ui.SettingsDialog
 import com.scrivi.app.ui.scriviPalette
 import com.scrivi.app.updates.AndroidUpdateInfo
 import com.scrivi.app.updates.ApkUpdater
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
+    private data class UiSnapshot(
+        val loaded: Boolean = false,
+        val themeName: String = "Pastel",
+        val categories: List<Category> = emptyList(),
+        val todos: List<Todo> = emptyList(),
+    )
+
     private lateinit var db: ScriviDb
     private lateinit var credentials: SecureCredentials
     private lateinit var syncManager: SyncManager
     private val apkUpdater = ApkUpdater()
 
-    private val refreshTick = mutableIntStateOf(0)
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val dbDispatcher = Dispatchers.IO.limitedParallelism(1)
+
+    private val uiState = mutableStateOf(UiSnapshot())
     private val errorMessage = mutableStateOf<String?>(null)
     private val availableUpdate = mutableStateOf<AndroidUpdateInfo?>(null)
     private val checkingUpdate = mutableStateOf(false)
@@ -68,10 +86,24 @@ class MainActivity : ComponentActivity() {
             db = db,
             credentials = credentials,
             scope = lifecycleScope,
-            onDataChanged = { refreshTick.intValue++ },
+            onDataChanged = { reloadFromDb() },
         )
 
         handlePairingIntent(intent)
+
+        lifecycleScope.launch {
+            val snap = withContext(dbDispatcher) { db.loadUiSnapshot() }
+            uiState.value = UiSnapshot(
+                loaded = true,
+                themeName = snap.themeName,
+                categories = snap.categories,
+                todos = snap.todos,
+            )
+            syncManager.initialize()
+            if (syncManager.currentCredentials() != null) {
+                syncManager.syncNow(forcePush = false)
+            }
+        }
 
         lifecycle.addObserver(LifecycleEventObserver { _, event ->
             when (event) {
@@ -89,98 +121,113 @@ class MainActivity : ComponentActivity() {
         checkForUpdatesSilently()
 
         setContent {
-            val tick = refreshTick.intValue
-            val themeName = remember(tick) { db.appTheme() }
-            val categories = remember(tick) { db.listCategories() }
-            val todos = remember(tick) { db.listTodos() }
+            val state = uiState.value
+            val palette = scriviPalette(state.themeName)
+
+            if (!state.loaded) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(palette.background)
+                )
+                return@setContent
+            }
+
             val syncState by syncManager.state.collectAsState()
+            val syncCredentials by syncManager.credentialsState.collectAsState()
             var showSettings by remember { mutableStateOf(false) }
 
-            MainScreen(
-                themeName = themeName,
-                categories = categories,
-                todos = todos,
-                syncState = syncState,
-                onRefreshSync = { syncManager.syncNow(forcePush = false) },
-                onOpenSettings = { showSettings = true },
-                onAddCategory = { name, icon ->
-                    runDbAction {
-                        db.addCategory(name, icon)
-                        syncManager.schedulePushAfterEdit()
-                    }
-                },
-                onSetCategoryIcon = { id, icon ->
-                    runDbAction {
-                        db.setCategoryIcon(id, icon)
-                        syncManager.schedulePushAfterEdit()
-                    }
-                },
-                onSetCategoryColor = { id, color ->
-                    runDbAction {
-                        db.setCategoryColor(id, color)
-                        syncManager.schedulePushAfterEdit()
-                    }
-                },
-                onMoveCategory = { id, idx ->
-                    runDbAction {
-                        db.moveCategory(id, idx)
-                        syncManager.schedulePushAfterEdit()
-                    }
-                },
-                onDeleteCategory = { id ->
-                    runDbAction {
-                        db.deleteCategory(id)
-                        syncManager.schedulePushAfterEdit()
-                    }
-                },
-                onAddTodo = { catId, title ->
-                    runDbAction {
-                        db.addTodo(title, catId)
-                        syncManager.schedulePushAfterEdit()
-                    }
-                },
-                onToggleTodoDone = { id, done ->
-                    runDbAction {
+            val onRefreshSync = remember { { syncManager.syncNow(forcePush = false) } }
+            val onOpenSettings = remember { { showSettings = true } }
+            val onAddCategory = remember {
+                { name: String, icon: String ->
+                    runDbAction { db.addCategory(name, icon) }
+                }
+            }
+            val onSetCategoryIcon = remember {
+                { id: Long, icon: String ->
+                    runDbAction { db.setCategoryIcon(id, icon) }
+                }
+            }
+            val onSetCategoryColor = remember {
+                { id: Long, color: String ->
+                    runDbAction { db.setCategoryColor(id, color) }
+                }
+            }
+            val onMoveCategory = remember {
+                { id: Long, idx: Int ->
+                    runDbAction { db.moveCategory(id, idx) }
+                }
+            }
+            val onDeleteCategory = remember {
+                { id: Long ->
+                    runDbAction { db.deleteCategory(id) }
+                }
+            }
+            val onAddTodo = remember {
+                { catId: Long, title: String ->
+                    runDbAction { db.addTodo(title, catId) }
+                }
+            }
+            val onToggleTodoDone = remember {
+                { id: Long, done: Boolean ->
+                    runDbAction(optimistic = { cur -> optimisticToggleDone(cur, id, done) }) {
                         db.setDone(id, done)
-                        syncManager.schedulePushAfterEdit()
                     }
-                },
-                onToggleTodoPriority = { id, high ->
-                    runDbAction {
+                }
+            }
+            val onToggleTodoPriority = remember {
+                { id: Long, high: Boolean ->
+                    runDbAction(optimistic = { cur -> optimisticTogglePriority(cur, id, high) }) {
                         db.setHighPriority(id, high)
-                        syncManager.schedulePushAfterEdit()
                     }
-                },
-                onEditTodo = { id, title ->
-                    runDbAction {
-                        db.setTitle(id, title)
-                        syncManager.schedulePushAfterEdit()
-                    }
-                },
-                onMoveTodo = { id, catId, parentId, index ->
-                    runDbAction {
-                        db.moveTodoTo(id, catId, parentId, index)
-                        syncManager.schedulePushAfterEdit()
-                    }
-                },
-                onDeleteTodo = { id ->
-                    runDbAction {
-                        db.deleteTodo(id)
-                        syncManager.schedulePushAfterEdit()
-                    }
-                },
+                }
+            }
+            val onEditTodo = remember {
+                { id: Long, title: String ->
+                    runDbAction { db.setTitle(id, title) }
+                }
+            }
+            val onMoveTodo = remember {
+                { id: Long, catId: Long, parentId: Long?, index: Int ->
+                    runDbAction { db.moveTodoTo(id, catId, parentId, index) }
+                }
+            }
+            val onDeleteTodo = remember {
+                { id: Long ->
+                    runDbAction { db.deleteTodo(id) }
+                }
+            }
+
+            MainScreen(
+                themeName = state.themeName,
+                categories = state.categories,
+                todos = state.todos,
+                syncState = syncState,
+                onRefreshSync = onRefreshSync,
+                onOpenSettings = onOpenSettings,
+                onAddCategory = onAddCategory,
+                onSetCategoryIcon = onSetCategoryIcon,
+                onSetCategoryColor = onSetCategoryColor,
+                onMoveCategory = onMoveCategory,
+                onDeleteCategory = onDeleteCategory,
+                onAddTodo = onAddTodo,
+                onToggleTodoDone = onToggleTodoDone,
+                onToggleTodoPriority = onToggleTodoPriority,
+                onEditTodo = onEditTodo,
+                onMoveTodo = onMoveTodo,
+                onDeleteTodo = onDeleteTodo,
             )
 
             if (showSettings) {
                 SettingsDialog(
-                    themeName = themeName,
-                    credentials = syncManager.currentCredentials(),
+                    themeName = state.themeName,
+                    credentials = syncCredentials,
                     syncState = syncState,
                     checkingUpdate = checkingUpdate.value,
                     onSelectTheme = { theme ->
-                        runDbAction {
+                        runDbAction(optimistic = { cur -> cur.copy(themeName = theme) }) {
                             db.setAppTheme(theme)
-                            syncManager.schedulePushAfterEdit()
                         }
                     },
                     onScanQr = {
@@ -199,7 +246,6 @@ class MainActivity : ComponentActivity() {
                 )
             }
 
-            val palette = scriviPalette(themeName)
             errorMessage.value?.let { msg ->
                 AlertDialog(
                     onDismissRequest = { errorMessage.value = null },
@@ -305,13 +351,86 @@ class MainActivity : ComponentActivity() {
         qrLauncher.launch(options)
     }
 
-    private fun runDbAction(block: () -> Unit) {
-        try {
-            block()
-            refreshTick.intValue++
-        } catch (e: Exception) {
-            errorMessage.value = e.message ?: "Operation failed"
+    private fun reloadFromDb() {
+        lifecycleScope.launch {
+            val snap = withContext(dbDispatcher) { db.loadUiSnapshot() }
+            uiState.value = UiSnapshot(
+                loaded = true,
+                themeName = snap.themeName,
+                categories = snap.categories,
+                todos = snap.todos,
+            )
         }
+    }
+
+    private fun runDbAction(
+        optimistic: ((UiSnapshot) -> UiSnapshot)? = null,
+        block: () -> Unit,
+    ) {
+        if (optimistic != null) {
+            uiState.value = optimistic(uiState.value)
+        }
+        lifecycleScope.launch {
+            try {
+                val snap = withContext(dbDispatcher) {
+                    block()
+                    db.loadUiSnapshot()
+                }
+                uiState.value = UiSnapshot(
+                    loaded = true,
+                    themeName = snap.themeName,
+                    categories = snap.categories,
+                    todos = snap.todos,
+                )
+                syncManager.schedulePushAfterEdit()
+            } catch (e: Exception) {
+                val snap = withContext(dbDispatcher) { db.loadUiSnapshot() }
+                uiState.value = UiSnapshot(
+                    loaded = true,
+                    themeName = snap.themeName,
+                    categories = snap.categories,
+                    todos = snap.todos,
+                )
+                errorMessage.value = e.message ?: "Operation failed"
+            }
+        }
+    }
+
+    private fun optimisticTogglePriority(
+        snapshot: UiSnapshot,
+        todoId: Long,
+        highPriority: Boolean,
+    ): UiSnapshot = snapshot.copy(
+        todos = snapshot.todos.map { t ->
+            if (t.id == todoId) t.copy(highPriority = highPriority) else t
+        }
+    )
+
+    private fun optimisticToggleDone(
+        snapshot: UiSnapshot,
+        todoId: Long,
+        done: Boolean,
+    ): UiSnapshot {
+        val all = snapshot.todos
+        val item = all.firstOrNull { it.id == todoId } ?: return snapshot
+        val updates = hashMapOf(todoId to done)
+        val children = all.filter { it.parentId == todoId }
+        if (children.isNotEmpty()) {
+            children.forEach { updates[it.id] = done }
+        } else if (item.parentId != null) {
+            val siblings = all.filter { it.parentId == item.parentId }
+            val allDone = siblings.all { if (it.id == todoId) done else it.done }
+            val parent = all.firstOrNull { it.id == item.parentId }
+            if (parent != null && parent.done != allDone) {
+                updates[parent.id] = allDone
+            }
+        }
+        return snapshot.copy(
+            todos = all.map { t ->
+                val target = updates[t.id]
+                if (target != null) t.copy(done = target) else t
+            }
+        )
     }
 
     private fun checkForUpdatesSilently() {

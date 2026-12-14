@@ -3,6 +3,44 @@
 A tiny Rust desktop todo list built with `eframe` / `egui`. Add todos with the Add button or
 Enter (and use Shift+Enter for line breaks), check them off, and delete them with the trash button.
 
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph DESKTOP [Desktop App]
+    D_UI["Rust and egui UI"]
+    D_DB["Local SQLite DB"]
+    D_SYNC["Sync Worker"]
+    D_UI --> D_DB
+    D_DB <--> D_SYNC
+  end
+
+  subgraph CLOUD [GitHub]
+    GIST["Private GitHub Gist JSON"]
+    REL["GitHub Releases Windows and Android"]
+  end
+
+  subgraph ANDROID [Android App]
+    A_UI["Kotlin and Jetpack Compose UI"]
+    A_DB["Local SQLite WAL DB"]
+    A_SYNC["SyncManager and Keystore"]
+    A_UI --> A_DB
+    A_DB <--> A_SYNC
+  end
+
+  D_SYNC <-->|"ETag sync + LWW merge"| GIST
+  A_SYNC <-->|"ETag sync + LWW merge"| GIST
+  D_UI -.->|"QR pairing URI"| A_UI
+  REL -.->|"SHA-256 verified installer"| D_UI
+  REL -.->|"SHA-256 verified APK"| A_UI
+```
+
+## What's Included
+
+- **Desktop (Rust / egui)**: Compact single-line and multiline text inputs, horizontal and vertical resizable category cards with persisted sizes, 1-level nested sub-items, drag-and-drop ordering, color and theme presets, Windows pinned mode, and SHA-256-verified auto-updates.
+- **Private GitHub Gist Sync & QR Pairing**: Zero-server sync via a secret Gist (`scrivi-sync.json`, schema `v1`), deterministic last-write-wins + tombstone merges, `If-None-Match` ETag polling, and one-scan `scrivi://pair` QR onboarding.
+- **Android (Kotlin / Jetpack Compose)**: Native offline-first app with thumb-zone bottom category bar and todo composer, swipeable category pages, bottom action sheet, R8-minified release builds, SQLite WAL + off-main-thread I/O and Keystore caching, in-app SHA-256-verified APK updater, and Robolectric Compose screenshot tests.
+
 Create categories, such as Life, Money, or Work, using **Add category** or Enter.
 Each category has its own todo entry and scrollable list. Drag any todo onto or
 indented below another todo to nest it as an indented sub-item (up to one level
@@ -98,14 +136,16 @@ gh secret set ANDROID_KEYSTORE_PASSWORD
 gh secret set ANDROID_KEY_PASSWORD
 ```
 
-If these secrets are not set, GitHub Actions falls back to a debug-signed APK.
+If these secrets are not set, GitHub Actions still builds an R8-optimized release APK (`assembleRelease`) and falls back to signing it with the debug key.
 
 ### Build and test Android locally
 
 ```sh
 cd android
-./gradlew testDebugUnitTest assembleDebug
+./gradlew testDebugUnitTest assembleRelease
 ```
+
+Compose UI tests render PNG screenshots to `android/app/build/outputs/screenshots/`.
 
 ## Windows installation and automatic updates
 

@@ -61,11 +61,14 @@ fun isValidSha256Hex(text: String): Boolean {
 }
 
 class ApkUpdater(
-    private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(120, TimeUnit.SECONDS)
-        .build(),
+    client: OkHttpClient? = null,
 ) {
+    private val httpClient: OkHttpClient by lazy {
+        client ?: OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(120, TimeUnit.SECONDS)
+            .build()
+    }
     private val json = Json { ignoreUnknownKeys = true }
 
     suspend fun checkForUpdate(
@@ -81,7 +84,7 @@ class ApkUpdater(
             .get()
             .build()
 
-        client.newCall(req).execute().use { resp ->
+        httpClient.newCall(req).execute().use { resp ->
             if (resp.code == 404) return@withContext null
             if (!resp.isSuccessful) {
                 throw IOException("Check for updates: GitHub returned HTTP ${resp.code}")
@@ -108,7 +111,7 @@ class ApkUpdater(
                 .header("User-Agent", "scrivi-android/${BuildConfig.APP_VERSION}")
                 .get()
                 .build()
-            val expectedHex = client.newCall(shaReq).execute().use { resp ->
+            val expectedHex = httpClient.newCall(shaReq).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     throw IOException("Download update checksum failed: HTTP ${resp.code}")
                 }
@@ -128,7 +131,7 @@ class ApkUpdater(
             val tempFile = File(dir, "update-download.apk")
             val finalFile = File(dir, "scrivi-update.apk")
 
-            client.newCall(apkReq).execute().use { resp ->
+            httpClient.newCall(apkReq).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     throw IOException("Download APK failed: HTTP ${resp.code}")
                 }

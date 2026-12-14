@@ -1,5 +1,6 @@
 package com.scrivi.app.data
 
+import androidx.compose.runtime.Immutable
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -32,6 +33,7 @@ fun validCategoryWidth(width: Long?): Boolean =
 fun validCategoryHeight(height: Long?): Boolean =
     height == null || height in CELL_MIN_HEIGHT..CELL_MAX_HEIGHT
 
+@Immutable
 data class Category(
     val id: Long,
     val syncId: String,
@@ -44,6 +46,7 @@ data class Category(
     val updatedAt: Long,
 )
 
+@Immutable
 data class Todo(
     val id: Long,
     val syncId: String,

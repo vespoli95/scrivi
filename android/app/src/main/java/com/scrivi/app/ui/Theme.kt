@@ -1,7 +1,9 @@
 package com.scrivi.app.ui
 
+import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.Color
 
+@Immutable
 data class ScriviPalette(
     val background: Color,
     val surface: Color,
@@ -16,6 +18,7 @@ data class ScriviPalette(
     val light: Boolean,
 )
 
+@Immutable
 data class PriorityHighlightColors(
     val fill: Color,
     val border: Color,
@@ -124,19 +127,18 @@ fun categoryCardColor(colorName: String, appTheme: String): Color {
     }
 }
 
+private val PRIORITY_HIGHLIGHT_LIGHT = PriorityHighlightColors(
+    fill = Color(248, 206, 206),
+    border = Color(229, 152, 155),
+    icon = Color(198, 78, 86),
+)
+
+private val PRIORITY_HIGHLIGHT_DARK = PriorityHighlightColors(
+    fill = Color(132, 66, 70),
+    border = Color(196, 118, 122),
+    icon = Color(244, 154, 158),
+)
+
 fun priorityHighlightColors(appTheme: String): PriorityHighlightColors {
-    val p = scriviPalette(appTheme)
-    return if (p.light) {
-        PriorityHighlightColors(
-            fill = Color(248, 206, 206),
-            border = Color(229, 152, 155),
-            icon = Color(198, 78, 86),
-        )
-    } else {
-        PriorityHighlightColors(
-            fill = Color(132, 66, 70),
-            border = Color(196, 118, 122),
-            icon = Color(244, 154, 158),
-        )
-    }
+    return if (scriviPalette(appTheme).light) PRIORITY_HIGHLIGHT_LIGHT else PRIORITY_HIGHLIGHT_DARK
 }

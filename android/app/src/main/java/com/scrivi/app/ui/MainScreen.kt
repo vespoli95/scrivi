@@ -12,11 +12,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -31,6 +29,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -74,6 +73,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
@@ -84,8 +84,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -130,6 +132,8 @@ fun MainScreen(
     val scope = rememberCoroutineScope()
     val pagerState = rememberPagerState(pageCount = { categories.size })
 
+    val flatRowsByCategory = remember(todos) { buildFlatRowsByCategory(todos) }
+
     var pendingJumpToLast by remember { mutableStateOf(false) }
     LaunchedEffect(categories.size) {
         if (pendingJumpToLast && categories.isNotEmpty()) {
@@ -139,9 +143,6 @@ fun MainScreen(
             pagerState.scrollToPage(categories.lastIndex)
         }
     }
-
-    val activeCategory = categories.getOrNull(pagerState.currentPage)
-    val todoDrafts = remember { mutableStateMapOf<Long, String>() }
 
     var showAddCategoryDialog by remember { mutableStateOf(false) }
     var newCategoryName by remember { mutableStateOf("") }
@@ -193,146 +194,17 @@ fun MainScreen(
             }
         },
         bottomBar = {
-            Surface(
-                color = palette.surface,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .imePadding(),
-            ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    HorizontalDivider(color = palette.border)
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        // Category switcher strip in thumb zone
-                        LazyRow(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("category_bar"),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            itemsIndexed(categories, key = { _, c -> c.id }) { index, cat ->
-                                val selected = index == pagerState.currentPage
-                                Surface(
-                                    onClick = {
-                                        scope.launch { pagerState.animateScrollToPage(index) }
-                                    },
-                                    shape = RoundedCornerShape(17.dp),
-                                    color = if (selected) {
-                                        palette.primary
-                                    } else {
-                                        categoryCardColor(cat.color, themeName)
-                                    },
-                                    border = if (selected) null else BorderStroke(1.dp, palette.border),
-                                    modifier = Modifier
-                                        .height(34.dp)
-                                        .testTag("category_chip_${cat.name}"),
-                                ) {
-                                    Box(
-                                        contentAlignment = Alignment.Center,
-                                        modifier = Modifier.padding(horizontal = 12.dp),
-                                    ) {
-                                        Text(
-                                            text = if (cat.icon.isEmpty()) cat.name else "${cat.icon} ${cat.name}",
-                                            color = if (selected) palette.onPrimary else palette.foreground,
-                                            fontSize = 13.sp,
-                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                }
-                            }
-
-                            item(key = "add_category_chip") {
-                                Surface(
-                                    onClick = { showAddCategoryDialog = true },
-                                    shape = RoundedCornerShape(17.dp),
-                                    color = palette.button,
-                                    border = BorderStroke(1.dp, palette.border),
-                                    modifier = Modifier
-                                        .height(34.dp)
-                                        .testTag("add_category_chip"),
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier.padding(horizontal = 11.dp),
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Add,
-                                            contentDescription = "New category",
-                                            tint = palette.foreground,
-                                            modifier = Modifier.size(16.dp),
-                                        )
-                                        Spacer(modifier = Modifier.width(3.dp))
-                                        Text(
-                                            text = "Category",
-                                            color = palette.foreground,
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.Medium,
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        // Bottom thumb-level todo composer
-                        if (activeCategory != null) {
-                            val draft = todoDrafts[activeCategory.id] ?: ""
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                CompactInputBox(
-                                    value = draft,
-                                    onValueChange = { todoDrafts[activeCategory.id] = it },
-                                    placeholder = "Add to ${activeCategory.name}...",
-                                    palette = palette,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .heightIn(min = 44.dp)
-                                        .testTag("todo_input_box"),
-                                    fieldTag = "todo_input",
-                                    onSubmit = {
-                                        if (draft.trim().isNotEmpty()) {
-                                            onAddTodo(activeCategory.id, draft)
-                                            todoDrafts[activeCategory.id] = ""
-                                        }
-                                    },
-                                )
-                                Surface(
-                                    onClick = {
-                                        if (draft.trim().isNotEmpty()) {
-                                            onAddTodo(activeCategory.id, draft)
-                                            todoDrafts[activeCategory.id] = ""
-                                        }
-                                    },
-                                    shape = RoundedCornerShape(8.dp),
-                                    color = palette.primary,
-                                    modifier = Modifier
-                                        .size(44.dp)
-                                        .testTag("todo_add_button"),
-                                ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Icon(
-                                            imageVector = Icons.Default.Add,
-                                            contentDescription = "Add todo",
-                                            tint = palette.onPrimary,
-                                            modifier = Modifier.size(22.dp),
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            BottomThumbDock(
+                categories = categories,
+                pagerState = pagerState,
+                themeName = themeName,
+                palette = palette,
+                onSelectPage = { index ->
+                    scope.launch { pagerState.animateScrollToPage(index) }
+                },
+                onOpenAddCategory = { showAddCategoryDialog = true },
+                onAddTodo = onAddTodo,
+            )
         },
     ) { padding ->
         Box(
@@ -386,23 +258,13 @@ fun MainScreen(
                     modifier = Modifier.fillMaxSize(),
                 ) { pageIndex ->
                     val category = categories[pageIndex]
-                    val catTodos = todos.filter { it.categoryId == category.id }
-                    val topTodos = catTodos
-                        .filter { it.parentId == null }
-                        .sortedWith(compareBy<Todo> { it.position }.thenBy { it.id })
-                    val childrenByParent = catTodos
-                        .filter { it.parentId != null }
-                        .groupBy { it.parentId!! }
-                        .mapValues { (_, list) ->
-                            list.sortedWith(compareBy<Todo> { it.position }.thenBy { it.id })
-                        }
+                    val flatRows = flatRowsByCategory[category.id].orEmpty()
 
                     CategoryPageCard(
                         category = category,
                         catIndex = pageIndex,
                         catCount = categories.size,
-                        topTodos = topTodos,
-                        childrenByParent = childrenByParent,
+                        flatRows = flatRows,
                         isRefreshing = syncState is SyncState.Syncing,
                         onRefreshSync = onRefreshSync,
                         themeName = themeName,
@@ -1087,14 +949,204 @@ private fun CompactInputBox(
     }
 }
 
+@Composable
+private fun BottomThumbDock(
+    categories: List<Category>,
+    pagerState: PagerState,
+    themeName: String,
+    palette: ScriviPalette,
+    onSelectPage: (Int) -> Unit,
+    onOpenAddCategory: () -> Unit,
+    onAddTodo: (Long, String) -> Unit,
+) {
+    val activeCategory = categories.getOrNull(pagerState.currentPage)
+    val todoDrafts = remember { mutableStateMapOf<Long, String>() }
+
+    Surface(
+        color = palette.surface,
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .imePadding(),
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            HorizontalDivider(color = palette.border)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                // Category switcher strip in thumb zone
+                LazyRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("category_bar"),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    itemsIndexed(categories, key = { _, c -> c.id }) { index, cat ->
+                        val selected = index == pagerState.currentPage
+                        Surface(
+                            onClick = { onSelectPage(index) },
+                            shape = RoundedCornerShape(17.dp),
+                            color = if (selected) {
+                                palette.primary
+                            } else {
+                                categoryCardColor(cat.color, themeName)
+                            },
+                            border = if (selected) null else BorderStroke(1.dp, palette.border),
+                            modifier = Modifier
+                                .height(34.dp)
+                                .testTag("category_chip_${cat.name}"),
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.padding(horizontal = 12.dp),
+                            ) {
+                                Text(
+                                    text = if (cat.icon.isEmpty()) cat.name else "${cat.icon} ${cat.name}",
+                                    color = if (selected) palette.onPrimary else palette.foreground,
+                                    fontSize = 13.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+
+                    item(key = "add_category_chip") {
+                        Surface(
+                            onClick = onOpenAddCategory,
+                            shape = RoundedCornerShape(17.dp),
+                            color = palette.button,
+                            border = BorderStroke(1.dp, palette.border),
+                            modifier = Modifier
+                                .height(34.dp)
+                                .testTag("add_category_chip"),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 11.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Add,
+                                    contentDescription = "New category",
+                                    tint = palette.foreground,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Text(
+                                    text = "Category",
+                                    color = palette.foreground,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Bottom thumb-level todo composer
+                if (activeCategory != null) {
+                    BottomTodoComposer(
+                        category = activeCategory,
+                        draft = todoDrafts[activeCategory.id] ?: "",
+                        palette = palette,
+                        onDraftChange = { todoDrafts[activeCategory.id] = it },
+                        onSubmit = { text ->
+                            onAddTodo(activeCategory.id, text)
+                            todoDrafts[activeCategory.id] = ""
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BottomTodoComposer(
+    category: Category,
+    draft: String,
+    palette: ScriviPalette,
+    onDraftChange: (String) -> Unit,
+    onSubmit: (String) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        CompactInputBox(
+            value = draft,
+            onValueChange = onDraftChange,
+            placeholder = "Add to ${category.name}...",
+            palette = palette,
+            modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 44.dp)
+                .testTag("todo_input_box"),
+            fieldTag = "todo_input",
+            onSubmit = {
+                if (draft.trim().isNotEmpty()) {
+                    onSubmit(draft)
+                }
+            },
+        )
+        Surface(
+            onClick = {
+                if (draft.trim().isNotEmpty()) {
+                    onSubmit(draft)
+                }
+            },
+            shape = RoundedCornerShape(8.dp),
+            color = palette.primary,
+            modifier = Modifier
+                .size(44.dp)
+                .testTag("todo_add_button"),
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = Icons.Default.Add,
+                    contentDescription = "Add todo",
+                    tint = palette.onPrimary,
+                    modifier = Modifier.size(22.dp),
+                )
+            }
+        }
+    }
+}
+
+private fun buildFlatRowsByCategory(todos: List<Todo>): Map<Long, List<FlatTodoRow>> {
+    if (todos.isEmpty()) return emptyMap()
+    val comparator = compareBy<Todo> { it.position }.thenBy { it.id }
+    return todos.groupBy { it.categoryId }.mapValues { (_, catTodos) ->
+        val topTodos = catTodos.filter { it.parentId == null }.sortedWith(comparator)
+        val childrenByParent = catTodos
+            .filter { it.parentId != null }
+            .groupBy { it.parentId!! }
+            .mapValues { (_, children) -> children.sortedWith(comparator) }
+        buildList(catTodos.size) {
+            for (parent in topTodos) {
+                val children = childrenByParent[parent.id].orEmpty()
+                add(FlatTodoRow(parent, isChild = false, hasChildren = children.isNotEmpty()))
+                for (child in children) {
+                    add(FlatTodoRow(child, isChild = true, hasChildren = false))
+                }
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun CategoryPageCard(
     category: Category,
     catIndex: Int,
     catCount: Int,
-    topTodos: List<Todo>,
-    childrenByParent: Map<Long, List<Todo>>,
+    flatRows: List<FlatTodoRow>,
     isRefreshing: Boolean,
     onRefreshSync: () -> Unit,
     themeName: String,
@@ -1216,7 +1268,7 @@ private fun CategoryPageCard(
                     .weight(1f)
                     .fillMaxWidth(),
             ) {
-                if (topTodos.isEmpty()) {
+                if (flatRows.isEmpty()) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
@@ -1230,24 +1282,16 @@ private fun CategoryPageCard(
                         )
                     }
                 } else {
-                    val flatRows = remember(topTodos, childrenByParent) {
-                        buildList {
-                            for (parent in topTodos) {
-                                val children = childrenByParent[parent.id].orEmpty()
-                                add(FlatTodoRow(parent, isChild = false, hasChildren = children.isNotEmpty()))
-                                for (child in children) {
-                                    add(FlatTodoRow(child, isChild = true, hasChildren = false))
-                                }
-                            }
-                        }
-                    }
-
                     LazyColumn(
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier.fillMaxSize(),
                     ) {
-                        itemsIndexed(flatRows, key = { _, row -> row.todo.id }) { _, row ->
+                        itemsIndexed(
+                            items = flatRows,
+                            key = { _, row -> row.todo.id },
+                            contentType = { _, row -> if (row.isChild) "child" else "parent" },
+                        ) { _, row ->
                             TodoRowItem(
                                 item = row.todo,
                                 isChild = row.isChild,
@@ -1268,6 +1312,7 @@ private fun CategoryPageCard(
     }
 }
 
+@Immutable
 private data class FlatTodoRow(
     val todo: Todo,
     val isChild: Boolean,
@@ -1294,33 +1339,30 @@ private fun TodoRowItem(
     }
     val rowBorder = if (item.highPriority) BorderStroke(1.dp, highlight.border) else null
 
-    Row(
-        modifier = Modifier
+    val rowContainerModifier = if (isChild) {
+        Modifier
             .fillMaxWidth()
-            .height(IntrinsicSize.Min),
-    ) {
-        if (isChild) {
-            Box(
-                modifier = Modifier
-                    .width(24.dp)
-                    .fillMaxHeight(),
-                contentAlignment = Alignment.Center,
-            ) {
-                Box(
-                    modifier = Modifier
-                        .width(1.5.dp)
-                        .fillMaxHeight()
-                        .background(palette.border)
+            .drawBehind {
+                val x = 12.dp.toPx()
+                drawLine(
+                    color = palette.border,
+                    start = Offset(x, 0f),
+                    end = Offset(x, size.height),
+                    strokeWidth = 1.5.dp.toPx(),
                 )
             }
-        }
+            .padding(start = 24.dp)
+    } else {
+        Modifier.fillMaxWidth()
+    }
 
+    Box(modifier = rowContainerModifier) {
         Surface(
             shape = RoundedCornerShape(8.dp),
             color = rowBg,
             border = rowBorder,
             modifier = Modifier
-                .weight(1f)
+                .fillMaxWidth()
                 .clip(RoundedCornerShape(8.dp))
                 .combinedClickable(
                     onClick = onToggleDone,
