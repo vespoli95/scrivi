@@ -70,6 +70,43 @@ cargo test --locked
 cargo clippy --all-targets --locked -- -D warnings
 ```
 
+## Sync across Desktop & Android (Private GitHub Gist)
+
+Scrivi syncs categories, todos, sub-items, colors, high-priority flags, and app themes across desktop and Android using a private GitHub Gist (desktop card widths and heights stay preserved across mobile edits):
+
+1. Create a GitHub Personal Access Token with **only the `gist` scope** (a Classic PAT can be set to *No expiration* and has no access to repositories or code).
+2. On Desktop Scrivi, open **Settings**, paste the token under **Cloud Sync (GitHub Gist)**, and click **Enable Sync**. Scrivi creates a secret Gist (`scrivi-sync.json`) and uploads your todos.
+3. Click **Pair Phone (QR)** in Desktop **Settings**, then open **Settings → Scan QR Code** (or **Paste code**) in Scrivi on Android.
+
+## Install on Android
+
+Download `scrivi-vVERSION-android.apk` from:
+
+<https://github.com/vespoli95/scrivi/releases/latest>
+
+Android builds also check GitHub Releases for newer versions and verify the `.apk.sha256` checksum before launching the Android package installer.
+
+### Consistent Android APK signing (recommended for in-place updates)
+
+Android requires matching signing keys to update an app in place without uninstalling. Generate a personal keystore once and upload it as GitHub repository secrets:
+
+```sh
+keytool -genkeypair -v -keystore scrivi-release.jks -keyalg RSA -keysize 2048 -validity 10000 -alias scrivi
+base64 -w 0 scrivi-release.jks | gh secret set ANDROID_KEYSTORE_BASE64
+gh secret set ANDROID_KEY_ALIAS --body scrivi
+gh secret set ANDROID_KEYSTORE_PASSWORD
+gh secret set ANDROID_KEY_PASSWORD
+```
+
+If these secrets are not set, GitHub Actions falls back to a debug-signed APK.
+
+### Build and test Android locally
+
+```sh
+cd android
+./gradlew testDebugUnitTest assembleDebug
+```
+
 ## Windows installation and automatic updates
 
 The Windows workflow builds an x64 executable on pull requests. Each successful

@@ -6,6 +6,7 @@ use scrivi::icons;
 use scrivi::layout;
 use scrivi::options;
 use scrivi::store;
+use scrivi::sync::{SyncController, DEFAULT_GITHUB_API_BASE};
 use scrivi::theme;
 use scrivi::ui::ScriviApp;
 use scrivi::updates::UpdateController;
@@ -37,7 +38,16 @@ fn main() -> eframe::Result {
                     theme::apply_egui_theme(&cc.egui_ctx, db.app_theme());
                     let platform = create_platform(cc);
                     let updates = UpdateController::start(cc.egui_ctx.clone());
-                    ScriviApp::new(db, platform, updates)
+                    let sync = db.sync_config().map(|cfg| {
+                        SyncController::start(
+                            cc.egui_ctx.clone(),
+                            Some(cfg),
+                            db.sync_etag().map(str::to_string),
+                            db.export_sync_snapshot(),
+                            DEFAULT_GITHUB_API_BASE.to_string(),
+                        )
+                    });
+                    ScriviApp::new(db, platform, updates).with_sync(sync)
                 }
                 Err(err) => {
                     eprintln!("{err}");

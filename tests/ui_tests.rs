@@ -2484,3 +2484,226 @@ fn test_todo_priority_highlight_toggle_and_persistence() {
     assert!(!child_row.high_priority);
     assert_eq!(child_row.highlight_fill, None);
 }
+
+#[test]
+fn test_cloud_sync_settings_qr_and_merge() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    };
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let stored_content = Arc::new(Mutex::new(String::new()));
+    let stored_etag = Arc::new(Mutex::new(String::from("\"etag-1\"")));
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let srv_content = stored_content.clone();
+    let srv_etag = stored_etag.clone();
+    let srv_stop = stop.clone();
+
+    let server_handle = thread::spawn(move || {
+        while !srv_stop.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).is_err() || req_line.is_empty() {
+                        continue;
+                    }
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("/");
+                    let mut headers = Vec::new();
+                    let mut content_length = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_length = v.trim().parse().unwrap_or(0);
+                            }
+                            headers.push((k.trim().to_string(), v.trim().to_string()));
+                        }
+                    }
+                    let mut body_buf = vec![0u8; content_length];
+                    if content_length > 0 {
+                        let _ = reader.read_exact(&mut body_buf);
+                    }
+                    let req_body = String::from_utf8_lossy(&body_buf).to_string();
+                    let (status, etag_hdr, resp_body) = match (method, path) {
+                        ("POST", "/gists") => {
+                            let parsed: serde_json::Value = serde_json::from_str(&req_body).unwrap();
+                            let content = parsed["files"][scrivi::sync::SYNC_GIST_FILENAME]
+                                ["content"]
+                                .as_str()
+                                .unwrap()
+                                .to_string();
+                            *srv_content.lock().unwrap() = content.clone();
+                            let etag = srv_etag.lock().unwrap().clone();
+                            let resp = serde_json::json!({
+                                "id": "gist-ui-1",
+                                "files": { scrivi::sync::SYNC_GIST_FILENAME: { "content": content } }
+                            });
+                            (201, Some(etag), resp.to_string())
+                        }
+                        ("GET", "/gists/gist-ui-1") => {
+                            let cur_etag = srv_etag.lock().unwrap().clone();
+                            let req_etag = headers
+                                .iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case("if-none-match"))
+                                .map(|(_, v)| v.as_str());
+                            if req_etag == Some(cur_etag.as_str()) {
+                                (304, Some(cur_etag), String::new())
+                            } else {
+                                let content = srv_content.lock().unwrap().clone();
+                                let resp = serde_json::json!({
+                                    "id": "gist-ui-1",
+                                    "files": { scrivi::sync::SYNC_GIST_FILENAME: { "content": content } }
+                                });
+                                (200, Some(cur_etag), resp.to_string())
+                            }
+                        }
+                        ("PATCH", "/gists/gist-ui-1") => {
+                            let parsed: serde_json::Value = serde_json::from_str(&req_body).unwrap();
+                            let content = parsed["files"][scrivi::sync::SYNC_GIST_FILENAME]
+                                ["content"]
+                                .as_str()
+                                .unwrap()
+                                .to_string();
+                            *srv_content.lock().unwrap() = content.clone();
+                            *srv_etag.lock().unwrap() = "\"etag-patch\"".into();
+                            let resp = serde_json::json!({
+                                "id": "gist-ui-1",
+                                "files": { scrivi::sync::SYNC_GIST_FILENAME: { "content": content } }
+                            });
+                            (200, Some("\"etag-patch\"".into()), resp.to_string())
+                        }
+                        _ => (404, None, "{}".into()),
+                    };
+                    let reason = match status {
+                        200 => "OK",
+                        201 => "Created",
+                        304 => "Not Modified",
+                        _ => "Not Found",
+                    };
+                    let mut head = format!("HTTP/1.1 {status} {reason}\r\nConnection: close\r\n");
+                    if let Some(etag) = etag_hdr {
+                        head.push_str(&format!("ETag: {etag}\r\n"));
+                    }
+                    if status != 304 {
+                        head.push_str(&format!("Content-Length: {}\r\n", resp_body.len()));
+                    }
+                    head.push_str("\r\n");
+                    let _ = stream.write_all(head.as_bytes());
+                    if status != 304 {
+                        let _ = stream.write_all(resp_body.as_bytes());
+                    }
+                    let _ = stream.flush();
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let mut db = MemoryDb::open_in_memory().unwrap();
+    let life_id = db.add_category("Life").unwrap();
+    db.add_in_category("Desktop task", life_id).unwrap();
+
+    let mut app = ScriviApp::new(
+        db,
+        Box::new(MockPlatform {
+            state: Rc::new(RefCell::new(MockPlatformState::default())),
+        }),
+        None,
+    )
+    .with_sync_api_base(format!("http://{addr}"));
+    let mut h = TestHarness::new(760.0, 640.0);
+    pump_unpinned(&mut h, &mut app);
+
+    // Open Settings -> enter token -> Enable Sync
+    let settings_rect = app.snapshot().settings_rect.unwrap();
+    h.click(&mut app, settings_rect.center());
+    assert_eq!(app.active_modal_title(), Some("Settings"));
+    let token_rect = app.snapshot().modal_sync_token_rect.unwrap();
+    h.replace_text(&mut app, token_rect, "ghp_mock_token_123");
+    let enable_btn = find_modal_button(&app, "Enable Sync");
+    h.click(&mut app, enable_btn.center());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.db().unwrap().sync_config().is_none() {
+        assert!(Instant::now() < deadline, "timed out waiting for sync configure");
+        thread::sleep(Duration::from_millis(10));
+        h.pump(&mut app);
+    }
+    assert_eq!(
+        app.db().unwrap().sync_config().unwrap().gist_id,
+        "gist-ui-1"
+    );
+
+    // Open Pair Phone (QR) modal and verify QR rect renders
+    let pair_btn = find_modal_button(&app, "Pair Phone (QR)");
+    h.click(&mut app, pair_btn.center());
+    assert_eq!(app.active_modal_title(), Some("Pair Phone"));
+    let qr_rect = app.snapshot().modal_qr_rect.expect("QR rect missing");
+    assert!(qr_rect.width() >= 120.0 && qr_rect.height() >= 120.0);
+    let close_qr = find_modal_button(&app, "Close");
+    h.click(&mut app, close_qr.center());
+
+    // Simulate mobile adding a todo to the remote Gist, then click Sync now
+    let mut remote_snap: scrivi::sync::SyncSnapshot =
+        serde_json::from_str(&stored_content.lock().unwrap()).unwrap();
+    let life_sync_id = app.db().unwrap().category_sync_id(life_id).unwrap().to_string();
+    remote_snap.todos.push(scrivi::sync::SyncTodo {
+        sync_id: "mobile-todo-1".into(),
+        title: "From Android".into(),
+        done: false,
+        category_sync_id: life_sync_id,
+        parent_sync_id: None,
+        position: 1,
+        high_priority: true,
+        updated_at: i64::MAX / 4,
+    });
+    *stored_content.lock().unwrap() = serde_json::to_string(&remote_snap).unwrap();
+    *stored_etag.lock().unwrap() = "\"etag-mobile\"".into();
+
+    let sync_now_btn = find_modal_button(&app, "Sync now");
+    h.click(&mut app, sync_now_btn.center());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !app
+        .db()
+        .unwrap()
+        .list_category_todos(life_id)
+        .iter()
+        .any(|t| t.title == "From Android")
+    {
+        assert!(Instant::now() < deadline, "timed out waiting for remote todo merge");
+        thread::sleep(Duration::from_millis(10));
+        h.pump(&mut app);
+    }
+
+    // Disconnect sync and verify local todos remain intact
+    let disconnect_btn = find_modal_button(&app, "Disconnect");
+    h.click(&mut app, disconnect_btn.center());
+    assert_eq!(app.active_modal_title(), Some("Disconnect sync?"));
+    let yes_btn = find_modal_button(&app, "Yes");
+    h.click(&mut app, yes_btn.center());
+    assert!(app.db().unwrap().sync_config().is_none());
+    assert_eq!(app.db().unwrap().list_category_todos(life_id).len(), 2);
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server_handle.join();
+}

@@ -4,8 +4,13 @@ use std::path::Path;
 
 use rusqlite::{params, Connection, OptionalExtension};
 use thiserror::Error;
+use uuid::Uuid;
 
 use crate::layout::{CELL_MAX_HEIGHT, CELL_MAX_WIDTH, CELL_MIN_HEIGHT, CELL_MIN_WIDTH};
+use crate::sync::{
+    now_utc_ms, SyncCategory, SyncConfig, SyncSnapshot, SyncTheme, SyncTodo, SyncTombstone,
+    SYNC_SCHEMA_VERSION,
+};
 use crate::theme::{valid_app_theme, valid_category_color, DEFAULT_THEME};
 
 pub const CATEGORY_EMOJIS: &[&str] = &[
@@ -68,12 +73,26 @@ pub enum StoreError {
     Storage(String),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SyncMeta {
+    sync_id: String,
+    updated_at: i64,
+}
+
 /// In-memory view backed by SQLite. All SQLite writes succeed before the cached maps change.
 pub struct MemoryDb {
     disk: Option<Connection>,
     todos: HashMap<i64, Todo>,
     categories: HashMap<i64, Category>,
+    category_sync: HashMap<i64, SyncMeta>,
+    todo_sync: HashMap<i64, SyncMeta>,
+    tombstones: HashMap<(String, String), i64>,
     app_theme: String,
+    theme_updated_at: i64,
+    sync_config: Option<SyncConfig>,
+    sync_etag: Option<String>,
+    local_revision: u64,
+    last_timestamp_ms: i64,
 }
 
 pub fn open_default_db() -> Result<MemoryDb, StoreError> {
@@ -115,10 +134,24 @@ impl MemoryDb {
             disk: Some(disk),
             todos: HashMap::new(),
             categories: HashMap::new(),
+            category_sync: HashMap::new(),
+            todo_sync: HashMap::new(),
+            tombstones: HashMap::new(),
             app_theme: String::new(),
+            theme_updated_at: 0,
+            sync_config: None,
+            sync_etag: None,
+            local_revision: 0,
+            last_timestamp_ms: 0,
         };
         db.load()?;
         Ok(db)
+    }
+
+    fn next_timestamp_ms(&mut self) -> i64 {
+        let now = now_utc_ms().max(self.last_timestamp_ms.saturating_add(1));
+        self.last_timestamp_ms = now;
+        now
     }
 
     fn conn(&self) -> Result<&Connection, StoreError> {
@@ -179,35 +212,50 @@ impl MemoryDb {
         self.migrate_category_height()?;
         self.migrate_todo_priority()?;
         self.recover_uncategorized()?;
+        self.migrate_sync_metadata()?;
         self.load_categories()?;
 
-        let (stored_theme, loaded_todos) = {
+        let (stored_theme, theme_updated_at, sync_token, sync_gist_id, sync_etag, loaded_todos, loaded_tombstones) = {
             let conn = self.conn()?;
-            let stored_theme: Option<String> = conn
-                .query_row("SELECT value FROM settings WHERE key = 'theme'", [], |row| {
+            let load_setting = |key: &str| -> Result<Option<String>, StoreError> {
+                conn.query_row("SELECT value FROM settings WHERE key = ?1", params![key], |row| {
                     row.get(0)
                 })
                 .optional()
-                .map_err(|e| StoreError::Storage(format!("load theme: {e}")))?;
+                .map_err(|e| StoreError::Storage(format!("load {key}: {e}")))
+            };
+            let stored_theme = load_setting("theme")?;
+            let theme_updated_at = load_setting("theme_updated_at")?
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(0);
+            let sync_token = load_setting("sync_token")?;
+            let sync_gist_id = load_setting("sync_gist_id")?;
+            let sync_etag = load_setting("sync_etag")?.filter(|s| !s.is_empty());
 
             let mut stmt = conn
                 .prepare(
-                    "SELECT id, title, done, COALESCE(category_id, 0), position, parent_id, high_priority FROM todos",
+                    "SELECT id, title, done, COALESCE(category_id, 0), position, parent_id, high_priority, sync_id, updated_at FROM todos",
                 )
                 .map_err(|e| StoreError::Storage(format!("load todos: {e}")))?;
             let rows = stmt
                 .query_map([], |row| {
                     let done_int: i64 = row.get(2)?;
                     let high_priority_int: i64 = row.get(6)?;
-                    Ok(Todo {
-                        id: row.get(0)?,
-                        title: row.get(1)?,
-                        done: done_int != 0,
-                        category_id: row.get(3)?,
-                        position: row.get(4)?,
-                        parent_id: row.get(5)?,
-                        high_priority: high_priority_int != 0,
-                    })
+                    Ok((
+                        Todo {
+                            id: row.get(0)?,
+                            title: row.get(1)?,
+                            done: done_int != 0,
+                            category_id: row.get(3)?,
+                            position: row.get(4)?,
+                            parent_id: row.get(5)?,
+                            high_priority: high_priority_int != 0,
+                        },
+                        SyncMeta {
+                            sync_id: row.get(7)?,
+                            updated_at: row.get(8)?,
+                        },
+                    ))
                 })
                 .map_err(|e| StoreError::Storage(format!("load todos: {e}")))?;
 
@@ -215,7 +263,34 @@ impl MemoryDb {
             for row in rows {
                 loaded_todos.push(row.map_err(|e| StoreError::Storage(format!("read todo: {e}")))?);
             }
-            (stored_theme, loaded_todos)
+
+            let mut t_stmt = conn
+                .prepare("SELECT entity_type, sync_id, deleted_at FROM sync_tombstones")
+                .map_err(|e| StoreError::Storage(format!("load tombstones: {e}")))?;
+            let t_rows = t_stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                })
+                .map_err(|e| StoreError::Storage(format!("load tombstones: {e}")))?;
+            let mut loaded_tombstones = Vec::new();
+            for row in t_rows {
+                loaded_tombstones
+                    .push(row.map_err(|e| StoreError::Storage(format!("read tombstone: {e}")))?);
+            }
+
+            (
+                stored_theme,
+                theme_updated_at,
+                sync_token,
+                sync_gist_id,
+                sync_etag,
+                loaded_todos,
+                loaded_tombstones,
+            )
         };
 
         self.app_theme = match stored_theme {
@@ -228,8 +303,24 @@ impl MemoryDb {
                 self.app_theme
             )));
         }
-        for item in loaded_todos {
+        self.theme_updated_at = theme_updated_at;
+        self.last_timestamp_ms = self.last_timestamp_ms.max(theme_updated_at);
+        self.sync_config = match (sync_token, sync_gist_id) {
+            (Some(token), Some(gist_id)) if !token.is_empty() && !gist_id.is_empty() => {
+                Some(SyncConfig { token, gist_id })
+            }
+            _ => None,
+        };
+        self.sync_etag = sync_etag;
+
+        for (item, meta) in loaded_todos {
+            self.last_timestamp_ms = self.last_timestamp_ms.max(meta.updated_at);
+            self.todo_sync.insert(item.id, meta);
             self.todos.insert(item.id, item);
+        }
+        for (entity_type, sync_id, deleted_at) in loaded_tombstones {
+            self.last_timestamp_ms = self.last_timestamp_ms.max(deleted_at);
+            self.tombstones.insert((entity_type, sync_id), deleted_at);
         }
         Ok(())
     }
@@ -397,29 +488,105 @@ impl MemoryDb {
         Ok(())
     }
 
+    fn migrate_sync_metadata(&mut self) -> Result<(), StoreError> {
+        let base_ts = now_utc_ms();
+        let conn = self.conn_mut()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| StoreError::Storage(format!("begin sync migration: {e}")))?;
+
+        for table in ["categories", "todos"] {
+            if !Self::table_has_column(&tx, table, "sync_id")? {
+                tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN sync_id TEXT"))
+                    .map_err(|e| StoreError::Storage(format!("migrate {table} sync_id: {e}")))?;
+            }
+            if !Self::table_has_column(&tx, table, "updated_at")? {
+                tx.execute_batch(&format!(
+                    "ALTER TABLE {table} ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0"
+                ))
+                .map_err(|e| StoreError::Storage(format!("migrate {table} updated_at: {e}")))?;
+            }
+
+            let mut stmt = tx
+                .prepare(&format!("SELECT id, sync_id, updated_at FROM {table}"))
+                .map_err(|e| StoreError::Storage(format!("read {table} sync metadata: {e}")))?;
+            let rows: Vec<(i64, Option<String>, i64)> = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .map_err(|e| StoreError::Storage(format!("read {table} sync metadata: {e}")))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| StoreError::Storage(format!("read {table} sync metadata: {e}")))?;
+            drop(stmt);
+
+            for (row_id, existing_sync_id, existing_updated) in rows {
+                let needs_id = existing_sync_id
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty());
+                let needs_ts = existing_updated <= 0;
+                if needs_id || needs_ts {
+                    let sync_id = if needs_id {
+                        Uuid::new_v4().to_string()
+                    } else {
+                        existing_sync_id.unwrap_or_default()
+                    };
+                    let updated_at = if needs_ts { base_ts } else { existing_updated };
+                    tx.execute(
+                        &format!("UPDATE {table} SET sync_id = ?1, updated_at = ?2 WHERE id = ?3"),
+                        params![sync_id, updated_at, row_id],
+                    )
+                    .map_err(|e| {
+                        StoreError::Storage(format!("backfill {table} sync metadata: {e}"))
+                    })?;
+                }
+            }
+        }
+
+        tx.execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_categories_sync_id ON categories(sync_id);
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_todos_sync_id ON todos(sync_id);
+             CREATE TABLE IF NOT EXISTS sync_tombstones (
+                 entity_type TEXT NOT NULL,
+                 sync_id TEXT NOT NULL,
+                 deleted_at INTEGER NOT NULL,
+                 PRIMARY KEY (entity_type, sync_id)
+             );",
+        )
+        .map_err(|e| StoreError::Storage(format!("create sync metadata schema: {e}")))?;
+
+        tx.commit()
+            .map_err(|e| StoreError::Storage(format!("save sync migration: {e}")))?;
+        Ok(())
+    }
+
     fn load_categories(&mut self) -> Result<(), StoreError> {
         let loaded = {
             let conn = self.conn()?;
             let mut stmt = conn
-                .prepare("SELECT id, name, icon, color, position, width, height FROM categories")
+                .prepare("SELECT id, name, icon, color, position, width, height, sync_id, updated_at FROM categories")
                 .map_err(|e| StoreError::Storage(format!("load categories: {e}")))?;
             let rows = stmt
                 .query_map([], |row| {
-                    Ok(Category {
-                        id: row.get(0)?,
-                        name: row.get(1)?,
-                        icon: row.get(2)?,
-                        color: row.get(3)?,
-                        position: row.get(4)?,
-                        width: row.get(5)?,
-                        height: row.get(6)?,
-                    })
+                    Ok((
+                        Category {
+                            id: row.get(0)?,
+                            name: row.get(1)?,
+                            icon: row.get(2)?,
+                            color: row.get(3)?,
+                            position: row.get(4)?,
+                            width: row.get(5)?,
+                            height: row.get(6)?,
+                        },
+                        SyncMeta {
+                            sync_id: row.get(7)?,
+                            updated_at: row.get(8)?,
+                        },
+                    ))
                 })
                 .map_err(|e| StoreError::Storage(format!("load categories: {e}")))?;
 
             let mut items = Vec::new();
             for row in rows {
-                let item = row.map_err(|e| StoreError::Storage(format!("read category: {e}")))?;
+                let (item, meta) =
+                    row.map_err(|e| StoreError::Storage(format!("read category: {e}")))?;
                 if !valid_category_color(&item.color) {
                     return Err(StoreError::Storage(format!(
                         "read category {}: unknown color {:?}",
@@ -438,15 +605,413 @@ impl MemoryDb {
                         item.id, item.height
                     )));
                 }
-                items.push(item);
+                items.push((item, meta));
             }
             items
         };
 
-        for item in loaded {
+        for (item, meta) in loaded {
+            self.last_timestamp_ms = self.last_timestamp_ms.max(meta.updated_at);
+            self.category_sync.insert(item.id, meta);
             self.categories.insert(item.id, item);
         }
         Ok(())
+    }
+
+    pub fn local_revision(&self) -> u64 {
+        self.local_revision
+    }
+
+    pub fn sync_config(&self) -> Option<SyncConfig> {
+        self.sync_config.clone()
+    }
+
+    pub fn sync_etag(&self) -> Option<&str> {
+        self.sync_etag.as_deref()
+    }
+
+    pub fn category_sync_id(&self, id: i64) -> Option<&str> {
+        self.category_sync.get(&id).map(|m| m.sync_id.as_str())
+    }
+
+    pub fn todo_sync_id(&self, id: i64) -> Option<&str> {
+        self.todo_sync.get(&id).map(|m| m.sync_id.as_str())
+    }
+
+    pub fn set_sync_config(
+        &mut self,
+        config: Option<&SyncConfig>,
+        etag: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let token_val = config.map(|c| c.token.as_str()).unwrap_or("");
+        let gist_val = config.map(|c| c.gist_id.as_str()).unwrap_or("");
+        let etag_val = etag.unwrap_or("");
+
+        let conn = self.conn_mut()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| StoreError::Storage(format!("begin sync config save: {e}")))?;
+        for (key, val) in [
+            ("sync_token", token_val),
+            ("sync_gist_id", gist_val),
+            ("sync_etag", etag_val),
+        ] {
+            if val.is_empty() {
+                tx.execute("DELETE FROM settings WHERE key = ?1", params![key])
+                    .map_err(|e| StoreError::Storage(format!("clear {key}: {e}")))?;
+            } else {
+                tx.execute(
+                    "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![key, val],
+                )
+                .map_err(|e| StoreError::Storage(format!("save {key}: {e}")))?;
+            }
+        }
+        tx.commit()
+            .map_err(|e| StoreError::Storage(format!("save sync config: {e}")))?;
+
+        self.sync_config = config.cloned();
+        self.sync_etag = etag.filter(|s| !s.is_empty()).map(str::to_string);
+        Ok(())
+    }
+
+    pub fn set_sync_etag(&mut self, etag: Option<&str>) -> Result<(), StoreError> {
+        let etag_val = etag.unwrap_or("");
+        if etag_val.is_empty() {
+            self.conn()?
+                .execute("DELETE FROM settings WHERE key = 'sync_etag'", [])
+                .map_err(|e| StoreError::Storage(format!("clear sync_etag: {e}")))?;
+        } else {
+            self.conn()?
+                .execute(
+                    "INSERT INTO settings (key, value) VALUES ('sync_etag', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![etag_val],
+                )
+                .map_err(|e| StoreError::Storage(format!("save sync_etag: {e}")))?;
+        }
+        self.sync_etag = etag.filter(|s| !s.is_empty()).map(str::to_string);
+        Ok(())
+    }
+
+    pub fn export_sync_snapshot(&self) -> SyncSnapshot {
+        let mut categories = Vec::with_capacity(self.categories.len());
+        for cat in self.categories.values() {
+            let Some(meta) = self.category_sync.get(&cat.id) else {
+                continue;
+            };
+            categories.push(SyncCategory {
+                sync_id: meta.sync_id.clone(),
+                name: cat.name.clone(),
+                icon: cat.icon.clone(),
+                color: cat.color.clone(),
+                position: cat.position,
+                width: cat.width,
+                height: cat.height,
+                updated_at: meta.updated_at,
+            });
+        }
+
+        let mut todos = Vec::with_capacity(self.todos.len());
+        for item in self.todos.values() {
+            let Some(meta) = self.todo_sync.get(&item.id) else {
+                continue;
+            };
+            let Some(cat_meta) = self.category_sync.get(&item.category_id) else {
+                continue;
+            };
+            let parent_sync_id = item
+                .parent_id
+                .and_then(|pid| self.todo_sync.get(&pid).map(|m| m.sync_id.clone()));
+            todos.push(SyncTodo {
+                sync_id: meta.sync_id.clone(),
+                title: item.title.clone(),
+                done: item.done,
+                category_sync_id: cat_meta.sync_id.clone(),
+                parent_sync_id,
+                position: item.position,
+                high_priority: item.high_priority,
+                updated_at: meta.updated_at,
+            });
+        }
+
+        let tombstones = self
+            .tombstones
+            .iter()
+            .map(|((entity_type, sync_id), &deleted_at)| SyncTombstone {
+                entity_type: entity_type.clone(),
+                sync_id: sync_id.clone(),
+                deleted_at,
+            })
+            .collect();
+
+        let mut snapshot = SyncSnapshot {
+            schema_version: SYNC_SCHEMA_VERSION,
+            theme: SyncTheme {
+                value: self.app_theme.clone(),
+                updated_at: self.theme_updated_at,
+            },
+            categories,
+            todos,
+            tombstones,
+        };
+        snapshot.canonicalize();
+        snapshot
+    }
+
+    /// Replaces local state with `merged` without bumping `local_revision`, preserving
+    /// local integer IDs where `sync_id` matches so active UI state stays intact.
+    pub fn apply_sync_snapshot(&mut self, merged: &SyncSnapshot) -> Result<bool, StoreError> {
+        let current = self.export_sync_snapshot();
+        let mut target = merged.clone();
+        target.canonicalize();
+        if current == target {
+            return Ok(false);
+        }
+
+        let theme_value = if valid_app_theme(&target.theme.value) {
+            target.theme.value.clone()
+        } else {
+            DEFAULT_THEME.to_string()
+        };
+        let theme_updated_at = target.theme.updated_at;
+
+        let existing_cat_ids: HashMap<&str, i64> = self
+            .category_sync
+            .iter()
+            .map(|(&id, meta)| (meta.sync_id.as_str(), id))
+            .collect();
+        let existing_todo_ids: HashMap<&str, i64> = self
+            .todo_sync
+            .iter()
+            .map(|(&id, meta)| (meta.sync_id.as_str(), id))
+            .collect();
+
+        let mut next_cat_id = self.categories.keys().copied().max().unwrap_or(0) + 1;
+        let mut cat_id_by_sync: HashMap<String, i64> = HashMap::with_capacity(target.categories.len());
+        let mut new_categories = HashMap::with_capacity(target.categories.len());
+        let mut new_category_sync = HashMap::with_capacity(target.categories.len());
+
+        for sc in &target.categories {
+            let id = match existing_cat_ids.get(sc.sync_id.as_str()) {
+                Some(&existing_id) => existing_id,
+                None => {
+                    let assigned = next_cat_id;
+                    next_cat_id += 1;
+                    assigned
+                }
+            };
+            let icon = if valid_category_icon(&sc.icon) {
+                sc.icon.clone()
+            } else {
+                String::new()
+            };
+            let color = if valid_category_color(&sc.color) {
+                sc.color.clone()
+            } else {
+                String::new()
+            };
+            let width = if valid_category_width(sc.width) {
+                sc.width
+            } else {
+                None
+            };
+            let height = if valid_category_height(sc.height) {
+                sc.height
+            } else {
+                None
+            };
+            cat_id_by_sync.insert(sc.sync_id.clone(), id);
+            new_categories.insert(
+                id,
+                Category {
+                    id,
+                    name: sc.name.clone(),
+                    icon,
+                    color,
+                    position: sc.position,
+                    width,
+                    height,
+                },
+            );
+            new_category_sync.insert(
+                id,
+                SyncMeta {
+                    sync_id: sc.sync_id.clone(),
+                    updated_at: sc.updated_at,
+                },
+            );
+        }
+
+        let mut next_todo_id = self.todos.keys().copied().max().unwrap_or(0) + 1;
+        let mut todo_id_by_sync: HashMap<String, i64> = HashMap::with_capacity(target.todos.len());
+        for st in &target.todos {
+            if !cat_id_by_sync.contains_key(&st.category_sync_id) {
+                continue;
+            }
+            let id = match existing_todo_ids.get(st.sync_id.as_str()) {
+                Some(&existing_id) => existing_id,
+                None => {
+                    let assigned = next_todo_id;
+                    next_todo_id += 1;
+                    assigned
+                }
+            };
+            todo_id_by_sync.insert(st.sync_id.clone(), id);
+        }
+
+        let mut new_todos = HashMap::with_capacity(todo_id_by_sync.len());
+        let mut new_todo_sync = HashMap::with_capacity(todo_id_by_sync.len());
+        for st in &target.todos {
+            let Some(&id) = todo_id_by_sync.get(&st.sync_id) else {
+                continue;
+            };
+            let Some(&category_id) = cat_id_by_sync.get(&st.category_sync_id) else {
+                continue;
+            };
+            let parent_id = st
+                .parent_sync_id
+                .as_ref()
+                .and_then(|pid| todo_id_by_sync.get(pid).copied());
+            new_todos.insert(
+                id,
+                Todo {
+                    id,
+                    title: st.title.clone(),
+                    done: st.done,
+                    category_id,
+                    position: st.position,
+                    parent_id,
+                    high_priority: st.high_priority,
+                },
+            );
+            new_todo_sync.insert(
+                id,
+                SyncMeta {
+                    sync_id: st.sync_id.clone(),
+                    updated_at: st.updated_at,
+                },
+            );
+        }
+
+        let mut new_tombstones = HashMap::with_capacity(target.tombstones.len());
+        for t in &target.tombstones {
+            new_tombstones.insert((t.entity_type.clone(), t.sync_id.clone()), t.deleted_at);
+        }
+
+        let conn = self.conn_mut()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| StoreError::Storage(format!("begin sync apply: {e}")))?;
+        tx.execute("DELETE FROM todos WHERE parent_id IS NOT NULL", [])
+            .map_err(|e| StoreError::Storage(format!("clear subtodos for sync: {e}")))?;
+        tx.execute("DELETE FROM todos", [])
+            .map_err(|e| StoreError::Storage(format!("clear todos for sync: {e}")))?;
+        tx.execute("DELETE FROM categories", [])
+            .map_err(|e| StoreError::Storage(format!("clear categories for sync: {e}")))?;
+        tx.execute("DELETE FROM sync_tombstones", [])
+            .map_err(|e| StoreError::Storage(format!("clear tombstones for sync: {e}")))?;
+
+        for (&id, cat) in &new_categories {
+            let meta = &new_category_sync[&id];
+            tx.execute(
+                "INSERT INTO categories (id, name, icon, color, position, width, height, sync_id, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    cat.id,
+                    cat.name,
+                    cat.icon,
+                    cat.color,
+                    cat.position,
+                    cat.width,
+                    cat.height,
+                    meta.sync_id,
+                    meta.updated_at,
+                ],
+            )
+            .map_err(|e| StoreError::Storage(format!("insert synced category: {e}")))?;
+        }
+
+        // Top-level todos before children so foreign key on parent_id is satisfied
+        for (&id, item) in new_todos.iter().filter(|(_, t)| t.parent_id.is_none()) {
+            let meta = &new_todo_sync[&id];
+            tx.execute(
+                "INSERT INTO todos (id, title, done, category_id, position, parent_id, high_priority, sync_id, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    item.id,
+                    item.title,
+                    item.done,
+                    item.category_id,
+                    item.position,
+                    item.parent_id,
+                    item.high_priority,
+                    meta.sync_id,
+                    meta.updated_at,
+                ],
+            )
+            .map_err(|e| StoreError::Storage(format!("insert synced todo: {e}")))?;
+        }
+        for (&id, item) in new_todos.iter().filter(|(_, t)| t.parent_id.is_some()) {
+            let meta = &new_todo_sync[&id];
+            tx.execute(
+                "INSERT INTO todos (id, title, done, category_id, position, parent_id, high_priority, sync_id, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    item.id,
+                    item.title,
+                    item.done,
+                    item.category_id,
+                    item.position,
+                    item.parent_id,
+                    item.high_priority,
+                    meta.sync_id,
+                    meta.updated_at,
+                ],
+            )
+            .map_err(|e| StoreError::Storage(format!("insert synced subtodo: {e}")))?;
+        }
+
+        for ((entity_type, sync_id), deleted_at) in &new_tombstones {
+            tx.execute(
+                "INSERT INTO sync_tombstones (entity_type, sync_id, deleted_at) VALUES (?1, ?2, ?3)",
+                params![entity_type, sync_id, deleted_at],
+            )
+            .map_err(|e| StoreError::Storage(format!("insert synced tombstone: {e}")))?;
+        }
+
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES ('theme', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![theme_value],
+        )
+        .map_err(|e| StoreError::Storage(format!("save synced theme: {e}")))?;
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES ('theme_updated_at', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![theme_updated_at.to_string()],
+        )
+        .map_err(|e| StoreError::Storage(format!("save synced theme timestamp: {e}")))?;
+
+        tx.commit()
+            .map_err(|e| StoreError::Storage(format!("commit sync apply: {e}")))?;
+
+        for meta in new_category_sync.values() {
+            self.last_timestamp_ms = self.last_timestamp_ms.max(meta.updated_at);
+        }
+        for meta in new_todo_sync.values() {
+            self.last_timestamp_ms = self.last_timestamp_ms.max(meta.updated_at);
+        }
+        for &deleted_at in new_tombstones.values() {
+            self.last_timestamp_ms = self.last_timestamp_ms.max(deleted_at);
+        }
+        self.last_timestamp_ms = self.last_timestamp_ms.max(theme_updated_at);
+
+        self.categories = new_categories;
+        self.category_sync = new_category_sync;
+        self.todos = new_todos;
+        self.todo_sync = new_todo_sync;
+        self.tombstones = new_tombstones;
+        self.app_theme = theme_value;
+        self.theme_updated_at = theme_updated_at;
+        Ok(true)
     }
 
     pub fn app_theme(&self) -> &str {
@@ -477,13 +1042,22 @@ impl MemoryDb {
             .max()
             .unwrap_or(0);
 
+        let sync_id = Uuid::new_v4().to_string();
+        let now = self.next_timestamp_ms();
         let conn = self.conn()?;
         conn.execute(
-            "INSERT INTO todos (title, category_id, position, parent_id) VALUES (?1, ?2, ?3, ?4)",
-            params![title, category_id, position, None::<i64>],
+            "INSERT INTO todos (title, category_id, position, parent_id, sync_id, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![title, category_id, position, None::<i64>, sync_id, now],
         )
         .map_err(|e| StoreError::Storage(format!("save todo: {e}")))?;
         let id = conn.last_insert_rowid();
+        self.todo_sync.insert(
+            id,
+            SyncMeta {
+                sync_id,
+                updated_at: now,
+            },
+        );
         self.todos.insert(
             id,
             Todo {
@@ -496,6 +1070,7 @@ impl MemoryDb {
                 high_priority: false,
             },
         );
+        self.local_revision += 1;
         Ok(id)
     }
 
@@ -532,13 +1107,22 @@ impl MemoryDb {
             .max()
             .unwrap_or(0);
 
+        let sync_id = Uuid::new_v4().to_string();
+        let now = self.next_timestamp_ms();
         let conn = self.conn()?;
         conn.execute(
-            "INSERT INTO categories (name, icon, position) VALUES (?1, ?2, ?3)",
-            params![name, icon, position],
+            "INSERT INTO categories (name, icon, position, sync_id, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![name, icon, position, sync_id, now],
         )
         .map_err(|e| StoreError::Storage(format!("save category: {e}")))?;
         let id = conn.last_insert_rowid();
+        self.category_sync.insert(
+            id,
+            SyncMeta {
+                sync_id,
+                updated_at: now,
+            },
+        );
         self.categories.insert(
             id,
             Category {
@@ -551,6 +1135,7 @@ impl MemoryDb {
                 height: None,
             },
         );
+        self.local_revision += 1;
         Ok(id)
     }
 
@@ -563,15 +1148,20 @@ impl MemoryDb {
                 "choose a category emoji from the picker".into(),
             ));
         }
+        let now = self.next_timestamp_ms();
         self.conn()?
             .execute(
-                "UPDATE categories SET icon = ?1 WHERE id = ?2",
-                params![icon, id],
+                "UPDATE categories SET icon = ?1, updated_at = ?2 WHERE id = ?3",
+                params![icon, now, id],
             )
             .map_err(|e| StoreError::Storage(format!("save category icon: {e}")))?;
         if let Some(item) = self.categories.get_mut(&id) {
             item.icon = icon.to_string();
         }
+        if let Some(meta) = self.category_sync.get_mut(&id) {
+            meta.updated_at = now;
+        }
+        self.local_revision += 1;
         Ok(())
     }
 
@@ -584,15 +1174,20 @@ impl MemoryDb {
                 "choose a valid category color".into(),
             ));
         }
+        let now = self.next_timestamp_ms();
         self.conn()?
             .execute(
-                "UPDATE categories SET color = ?1 WHERE id = ?2",
-                params![color, id],
+                "UPDATE categories SET color = ?1, updated_at = ?2 WHERE id = ?3",
+                params![color, now, id],
             )
             .map_err(|e| StoreError::Storage(format!("save category color: {e}")))?;
         if let Some(item) = self.categories.get_mut(&id) {
             item.color = color.to_string();
         }
+        if let Some(meta) = self.category_sync.get_mut(&id) {
+            meta.updated_at = now;
+        }
+        self.local_revision += 1;
         Ok(())
     }
 
@@ -606,15 +1201,20 @@ impl MemoryDb {
                 CELL_MIN_WIDTH as i64, CELL_MAX_WIDTH as i64
             )));
         }
+        let now = self.next_timestamp_ms();
         self.conn()?
             .execute(
-                "UPDATE categories SET width = ?1 WHERE id = ?2",
-                params![width, id],
+                "UPDATE categories SET width = ?1, updated_at = ?2 WHERE id = ?3",
+                params![width, now, id],
             )
             .map_err(|e| StoreError::Storage(format!("save category width: {e}")))?;
         if let Some(item) = self.categories.get_mut(&id) {
             item.width = width;
         }
+        if let Some(meta) = self.category_sync.get_mut(&id) {
+            meta.updated_at = now;
+        }
+        self.local_revision += 1;
         Ok(())
     }
 
@@ -628,15 +1228,20 @@ impl MemoryDb {
                 CELL_MIN_HEIGHT as i64, CELL_MAX_HEIGHT as i64
             )));
         }
+        let now = self.next_timestamp_ms();
         self.conn()?
             .execute(
-                "UPDATE categories SET height = ?1 WHERE id = ?2",
-                params![height, id],
+                "UPDATE categories SET height = ?1, updated_at = ?2 WHERE id = ?3",
+                params![height, now, id],
             )
             .map_err(|e| StoreError::Storage(format!("save category height: {e}")))?;
         if let Some(item) = self.categories.get_mut(&id) {
             item.height = height;
         }
+        if let Some(meta) = self.category_sync.get_mut(&id) {
+            meta.updated_at = now;
+        }
+        self.local_revision += 1;
         Ok(())
     }
 
@@ -661,16 +1266,21 @@ impl MemoryDb {
                 CELL_MIN_HEIGHT as i64, CELL_MAX_HEIGHT as i64
             )));
         }
+        let now = self.next_timestamp_ms();
         self.conn()?
             .execute(
-                "UPDATE categories SET width = ?1, height = ?2 WHERE id = ?3",
-                params![width, height, id],
+                "UPDATE categories SET width = ?1, height = ?2, updated_at = ?3 WHERE id = ?4",
+                params![width, height, now, id],
             )
             .map_err(|e| StoreError::Storage(format!("save category size: {e}")))?;
         if let Some(item) = self.categories.get_mut(&id) {
             item.width = width;
             item.height = height;
         }
+        if let Some(meta) = self.category_sync.get_mut(&id) {
+            meta.updated_at = now;
+        }
+        self.local_revision += 1;
         Ok(())
     }
 
@@ -678,13 +1288,26 @@ impl MemoryDb {
         if !valid_app_theme(name) {
             return Err(StoreError::Validation("choose a valid theme".into()));
         }
-        self.conn()?
-            .execute(
-                "INSERT INTO settings (key, value) VALUES ('theme', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![name],
-            )
+        let now = self.next_timestamp_ms();
+        let conn = self.conn_mut()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| StoreError::Storage(format!("begin theme update: {e}")))?;
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES ('theme', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![name],
+        )
+        .map_err(|e| StoreError::Storage(format!("save theme: {e}")))?;
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES ('theme_updated_at', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![now.to_string()],
+        )
+        .map_err(|e| StoreError::Storage(format!("save theme timestamp: {e}")))?;
+        tx.commit()
             .map_err(|e| StoreError::Storage(format!("save theme: {e}")))?;
         self.app_theme = name.to_string();
+        self.theme_updated_at = now;
+        self.local_revision += 1;
         Ok(())
     }
 
@@ -698,6 +1321,19 @@ impl MemoryDb {
         if !self.categories.contains_key(&id) {
             return Err(StoreError::CategoryNotFound);
         }
+        let now = self.next_timestamp_ms();
+        let cat_sync_id = self.category_sync.get(&id).map(|m| m.sync_id.clone());
+        let todo_sync_ids: Vec<(i64, String)> = self
+            .todos
+            .values()
+            .filter(|t| t.category_id == id)
+            .filter_map(|t| {
+                self.todo_sync
+                    .get(&t.id)
+                    .map(|m| (t.id, m.sync_id.clone()))
+            })
+            .collect();
+
         let conn = self.conn_mut()?;
         let tx = conn
             .transaction()
@@ -711,11 +1347,44 @@ impl MemoryDb {
             .map_err(|e| StoreError::Storage(format!("delete category todos: {e}")))?;
         tx.execute("DELETE FROM categories WHERE id = ?1", params![id])
             .map_err(|e| StoreError::Storage(format!("delete category: {e}")))?;
+        if let Some(ref c_sync) = cat_sync_id {
+            tx.execute(
+                "INSERT INTO sync_tombstones (entity_type, sync_id, deleted_at)
+                 VALUES ('category', ?1, ?2)
+                 ON CONFLICT(entity_type, sync_id) DO UPDATE SET deleted_at = MAX(deleted_at, excluded.deleted_at)",
+                params![c_sync, now],
+            )
+            .map_err(|e| StoreError::Storage(format!("record category tombstone: {e}")))?;
+        }
+        for (_, t_sync) in &todo_sync_ids {
+            tx.execute(
+                "INSERT INTO sync_tombstones (entity_type, sync_id, deleted_at)
+                 VALUES ('todo', ?1, ?2)
+                 ON CONFLICT(entity_type, sync_id) DO UPDATE SET deleted_at = MAX(deleted_at, excluded.deleted_at)",
+                params![t_sync, now],
+            )
+            .map_err(|e| StoreError::Storage(format!("record todo tombstone: {e}")))?;
+        }
         tx.commit()
             .map_err(|e| StoreError::Storage(format!("save category deletion: {e}")))?;
 
         self.categories.remove(&id);
+        self.category_sync.remove(&id);
+        if let Some(c_sync) = cat_sync_id {
+            self.tombstones
+                .entry(("category".into(), c_sync))
+                .and_modify(|d| *d = (*d).max(now))
+                .or_insert(now);
+        }
+        for (tid, t_sync) in todo_sync_ids {
+            self.todo_sync.remove(&tid);
+            self.tombstones
+                .entry(("todo".into(), t_sync))
+                .and_modify(|d| *d = (*d).max(now))
+                .or_insert(now);
+        }
         self.todos.retain(|_, item| item.category_id != id);
+        self.local_revision += 1;
         Ok(())
     }
 
@@ -727,15 +1396,20 @@ impl MemoryDb {
         if title.is_empty() {
             return Err(StoreError::Validation("enter a todo first".into()));
         }
+        let now = self.next_timestamp_ms();
         self.conn()?
             .execute(
-                "UPDATE todos SET title = ?1 WHERE id = ?2",
-                params![title, id],
+                "UPDATE todos SET title = ?1, updated_at = ?2 WHERE id = ?3",
+                params![title, now, id],
             )
             .map_err(|e| StoreError::Storage(format!("save todo title: {e}")))?;
         if let Some(item) = self.todos.get_mut(&id) {
             item.title = title;
         }
+        if let Some(meta) = self.todo_sync.get_mut(&id) {
+            meta.updated_at = now;
+        }
+        self.local_revision += 1;
         Ok(())
     }
 
@@ -785,14 +1459,15 @@ impl MemoryDb {
         }
         remaining.insert(index as usize, moving);
 
+        let now = self.next_timestamp_ms();
         let conn = self.conn_mut()?;
         let tx = conn
             .transaction()
             .map_err(|e| StoreError::Storage(format!("begin category reorder: {e}")))?;
         for (pos, group) in remaining.iter().enumerate() {
             tx.execute(
-                "UPDATE categories SET position = ?1 WHERE id = ?2",
-                params![pos as i64, group.id],
+                "UPDATE categories SET position = ?1, updated_at = ?2 WHERE id = ?3",
+                params![pos as i64, now, group.id],
             )
             .map_err(|e| StoreError::Storage(format!("save category order: {e}")))?;
         }
@@ -801,8 +1476,12 @@ impl MemoryDb {
 
         for (pos, mut group) in remaining.into_iter().enumerate() {
             group.position = pos as i64;
+            if let Some(meta) = self.category_sync.get_mut(&group.id) {
+                meta.updated_at = now;
+            }
             self.categories.insert(group.id, group);
         }
+        self.local_revision += 1;
         Ok(())
     }
 
@@ -894,28 +1573,29 @@ impl MemoryDb {
             }
         }
 
+        let now = self.next_timestamp_ms();
         let conn = self.conn_mut()?;
         let tx = conn
             .transaction()
             .map_err(|e| StoreError::Storage(format!("begin todo move: {e}")))?;
         for (pos, target) in remaining.iter().enumerate() {
             tx.execute(
-                "UPDATE todos SET category_id = ?1, parent_id = ?2, position = ?3 WHERE id = ?4",
-                params![category_id, parent_id, pos as i64, target.id],
+                "UPDATE todos SET category_id = ?1, parent_id = ?2, position = ?3, updated_at = ?4 WHERE id = ?5",
+                params![category_id, parent_id, pos as i64, now, target.id],
             )
             .map_err(|e| StoreError::Storage(format!("save todo order: {e}")))?;
         }
         if !children.is_empty() {
             tx.execute(
-                "UPDATE todos SET category_id = ?1 WHERE parent_id = ?2",
-                params![category_id, id],
+                "UPDATE todos SET category_id = ?1, updated_at = ?2 WHERE parent_id = ?3",
+                params![category_id, now, id],
             )
             .map_err(|e| StoreError::Storage(format!("move sub-category todos: {e}")))?;
         }
         for (parent, done) in &parent_done_updates {
             tx.execute(
-                "UPDATE todos SET done = ?1 WHERE id = ?2",
-                params![done, parent],
+                "UPDATE todos SET done = ?1, updated_at = ?2 WHERE id = ?3",
+                params![done, now, parent],
             )
             .map_err(|e| StoreError::Storage(format!("save completion: {e}")))?;
         }
@@ -926,18 +1606,28 @@ impl MemoryDb {
             target.category_id = category_id;
             target.parent_id = parent_id;
             target.position = pos as i64;
+            if let Some(meta) = self.todo_sync.get_mut(&target.id) {
+                meta.updated_at = now;
+            }
             self.todos.insert(target.id, target);
         }
         for child in children {
             if let Some(t) = self.todos.get_mut(&child) {
                 t.category_id = category_id;
             }
+            if let Some(meta) = self.todo_sync.get_mut(&child) {
+                meta.updated_at = now;
+            }
         }
         for (parent, done) in parent_done_updates {
             if let Some(t) = self.todos.get_mut(&parent) {
                 t.done = done;
             }
+            if let Some(meta) = self.todo_sync.get_mut(&parent) {
+                meta.updated_at = now;
+            }
         }
+        self.local_revision += 1;
         Ok(())
     }
 
@@ -967,14 +1657,15 @@ impl MemoryDb {
             }
         }
 
+        let now = self.next_timestamp_ms();
         let conn = self.conn_mut()?;
         let tx = conn
             .transaction()
             .map_err(|e| StoreError::Storage(format!("begin completion: {e}")))?;
         for (target, value) in &updates {
             tx.execute(
-                "UPDATE todos SET done = ?1 WHERE id = ?2",
-                params![value, target],
+                "UPDATE todos SET done = ?1, updated_at = ?2 WHERE id = ?3",
+                params![value, now, target],
             )
             .map_err(|e| StoreError::Storage(format!("save completion: {e}")))?;
         }
@@ -985,7 +1676,11 @@ impl MemoryDb {
             if let Some(t) = self.todos.get_mut(&target) {
                 t.done = value;
             }
+            if let Some(meta) = self.todo_sync.get_mut(&target) {
+                meta.updated_at = now;
+            }
         }
+        self.local_revision += 1;
         Ok(())
     }
 
@@ -994,15 +1689,20 @@ impl MemoryDb {
         if !self.todos.contains_key(&id) {
             return Err(StoreError::TodoNotFound);
         }
+        let now = self.next_timestamp_ms();
         self.conn()?
             .execute(
-                "UPDATE todos SET high_priority = ?1 WHERE id = ?2",
-                params![high_priority, id],
+                "UPDATE todos SET high_priority = ?1, updated_at = ?2 WHERE id = ?3",
+                params![high_priority, now, id],
             )
             .map_err(|e| StoreError::Storage(format!("save todo priority: {e}")))?;
         if let Some(item) = self.todos.get_mut(&id) {
             item.high_priority = high_priority;
         }
+        if let Some(meta) = self.todo_sync.get_mut(&id) {
+            meta.updated_at = now;
+        }
+        self.local_revision += 1;
         Ok(())
     }
 
@@ -1027,6 +1727,18 @@ impl MemoryDb {
                 .map(|_| (p, all_done))
         });
 
+        let now = self.next_timestamp_ms();
+        let deleted_ids_and_sync: Vec<(i64, String)> = self
+            .todos
+            .values()
+            .filter(|t| t.id == id || t.parent_id == Some(id))
+            .filter_map(|t| {
+                self.todo_sync
+                    .get(&t.id)
+                    .map(|m| (t.id, m.sync_id.clone()))
+            })
+            .collect();
+
         let conn = self.conn_mut()?;
         let tx = conn
             .transaction()
@@ -1035,10 +1747,19 @@ impl MemoryDb {
             .map_err(|e| StoreError::Storage(format!("delete sub-category todos: {e}")))?;
         tx.execute("DELETE FROM todos WHERE id = ?1", params![id])
             .map_err(|e| StoreError::Storage(format!("delete todo: {e}")))?;
+        for (_, t_sync) in &deleted_ids_and_sync {
+            tx.execute(
+                "INSERT INTO sync_tombstones (entity_type, sync_id, deleted_at)
+                 VALUES ('todo', ?1, ?2)
+                 ON CONFLICT(entity_type, sync_id) DO UPDATE SET deleted_at = MAX(deleted_at, excluded.deleted_at)",
+                params![t_sync, now],
+            )
+            .map_err(|e| StoreError::Storage(format!("record todo tombstone: {e}")))?;
+        }
         if let Some((parent, done)) = parent_done_update {
             tx.execute(
-                "UPDATE todos SET done = ?1 WHERE id = ?2",
-                params![done, parent],
+                "UPDATE todos SET done = ?1, updated_at = ?2 WHERE id = ?3",
+                params![done, now, parent],
             )
             .map_err(|e| StoreError::Storage(format!("save completion: {e}")))?;
         }
@@ -1046,11 +1767,22 @@ impl MemoryDb {
             .map_err(|e| StoreError::Storage(format!("save todo deletion: {e}")))?;
         self.todos
             .retain(|_, item| item.id != id && item.parent_id != Some(id));
+        for (tid, t_sync) in deleted_ids_and_sync {
+            self.todo_sync.remove(&tid);
+            self.tombstones
+                .entry(("todo".into(), t_sync))
+                .and_modify(|d| *d = (*d).max(now))
+                .or_insert(now);
+        }
         if let Some((parent, done)) = parent_done_update {
             if let Some(g) = self.todos.get_mut(&parent) {
                 g.done = done;
             }
+            if let Some(meta) = self.todo_sync.get_mut(&parent) {
+                meta.updated_at = now;
+            }
         }
+        self.local_revision += 1;
         Ok(())
     }
 }
@@ -1966,6 +2698,101 @@ mod tests {
         let mut reopened = MemoryDb::open(&path).unwrap();
         assert!(!reopened.todo(child_id).unwrap().high_priority);
         reopened.close().unwrap();
+        db.close().unwrap();
+    }
+
+    #[test]
+    fn test_sync_metadata_migration_tombstones_and_snapshot_apply() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("legacy_sync.sqlite");
+        let legacy = Connection::open(&path).unwrap();
+        legacy
+            .execute_batch(
+                "PRAGMA foreign_keys = ON;
+                 CREATE TABLE categories (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL COLLATE NOCASE UNIQUE, icon TEXT NOT NULL DEFAULT '');
+                 CREATE TABLE todos (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0 CHECK (done IN (0, 1)), category_id INTEGER REFERENCES categories(id));
+                 INSERT INTO categories (id, name) VALUES (1, 'Life');
+                 INSERT INTO todos (id, title, done, category_id) VALUES (1, 'Milk', 0, 1);",
+            )
+            .unwrap();
+        legacy.close().unwrap();
+
+        let mut db = MemoryDb::open(&path).unwrap();
+        let life_sync_id = db.category_sync_id(1).unwrap().to_string();
+        let milk_sync_id = db.todo_sync_id(1).unwrap().to_string();
+        assert!(!life_sync_id.is_empty());
+        assert!(!milk_sync_id.is_empty());
+        let rev_before = db.local_revision();
+
+        // Sync config and ETag persist across reopen
+        let cfg = SyncConfig {
+            token: "tok_123".into(),
+            gist_id: "gist_abc".into(),
+        };
+        db.set_sync_config(Some(&cfg), Some("\"etag-1\"")).unwrap();
+        assert_eq!(db.local_revision(), rev_before);
+
+        let mut reopened = MemoryDb::open(&path).unwrap();
+        assert_eq!(reopened.category_sync_id(1), Some(life_sync_id.as_str()));
+        assert_eq!(reopened.todo_sync_id(1), Some(milk_sync_id.as_str()));
+        assert_eq!(reopened.sync_config(), Some(cfg));
+        assert_eq!(reopened.sync_etag(), Some("\"etag-1\""));
+        reopened.close().unwrap();
+
+        // Deleting a todo records a tombstone and bumps revision
+        let temp_id = db.add_in_category("Temp", 1).unwrap();
+        let temp_sync = db.todo_sync_id(temp_id).unwrap().to_string();
+        db.delete(temp_id).unwrap();
+        assert!(db.local_revision() > rev_before);
+        let snap = db.export_sync_snapshot();
+        assert!(snap
+            .tombstones
+            .iter()
+            .any(|t| t.entity_type == "todo" && t.sync_id == temp_sync));
+
+        // Applying merged snapshot preserves local IDs on matching sync_ids and adds remote items
+        let mut remote = snap.clone();
+        remote.theme = SyncTheme {
+            value: "Ocean".into(),
+            updated_at: i64::MAX / 2,
+        };
+        remote.categories.push(SyncCategory {
+            sync_id: "remote-cat".into(),
+            name: "Work".into(),
+            icon: "💼".into(),
+            color: "Ocean".into(),
+            position: 1,
+            width: None,
+            height: None,
+            updated_at: 9999,
+        });
+        remote.todos.push(SyncTodo {
+            sync_id: "remote-todo".into(),
+            title: "Ship Android".into(),
+            done: false,
+            category_sync_id: "remote-cat".into(),
+            parent_sync_id: None,
+            position: 0,
+            high_priority: true,
+            updated_at: 9999,
+        });
+        let rev_before_apply = db.local_revision();
+        assert!(db.apply_sync_snapshot(&remote).unwrap());
+        assert_eq!(db.local_revision(), rev_before_apply);
+        assert_eq!(db.app_theme(), "Ocean");
+        assert_eq!(db.category_sync_id(1), Some(life_sync_id.as_str()));
+        assert_eq!(db.todo_sync_id(1), Some(milk_sync_id.as_str()));
+        let cats = db.list_categories();
+        assert_eq!(cats.len(), 2);
+        assert_eq!(cats[1].name, "Work");
+        assert_eq!(db.list_category_todos(cats[1].id)[0].title, "Ship Android");
+
+        // Second identical apply returns false (no-op)
+        assert!(!db.apply_sync_snapshot(&remote).unwrap());
+
+        db.set_sync_config(None, None).unwrap();
+        assert_eq!(db.sync_config(), None);
+        assert_eq!(db.sync_etag(), None);
         db.close().unwrap();
     }
 }

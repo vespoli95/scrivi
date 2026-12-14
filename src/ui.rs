@@ -16,10 +16,14 @@ use crate::layout::{
 };
 use crate::options::WindowPlatform;
 use crate::store::{MemoryDb, Todo, CATEGORY_EMOJIS};
+use crate::sync::{
+    format_pairing_uri, SyncCommand, SyncController, SyncEvent, SyncStatus,
+    DEFAULT_GITHUB_API_BASE,
+};
 use crate::theme::{
     apply_egui_theme, category_color, palette, priority_highlight_colors, APP_THEMES,
     CATEGORY_COLORS, DEFAULT_THEME, FONT_SIZE_BODY, FONT_SIZE_BUTTON, FONT_SIZE_HEADING,
-    FONT_SIZE_TITLE,
+    FONT_SIZE_SMALL, FONT_SIZE_TITLE,
 };
 use crate::updates::{UpdateController, UpdateEvent};
 
@@ -99,6 +103,10 @@ pub struct UiSnapshot {
     pub modal_startup_check_rect: Option<Rect>,
     pub modal_startup_disabled: bool,
     pub modal_startup_checked: bool,
+    pub modal_sync_token_rect: Option<Rect>,
+    pub modal_sync_gist_rect: Option<Rect>,
+    pub modal_sync_status: Option<String>,
+    pub modal_qr_rect: Option<Rect>,
 }
 
 impl Default for UiSnapshot {
@@ -125,6 +133,10 @@ impl Default for UiSnapshot {
             modal_startup_check_rect: None,
             modal_startup_disabled: false,
             modal_startup_checked: false,
+            modal_sync_token_rect: None,
+            modal_sync_gist_rect: None,
+            modal_sync_status: None,
+            modal_qr_rect: None,
         }
     }
 }
@@ -165,6 +177,7 @@ enum EmojiTarget {
 enum ConfirmKind {
     DeleteCategory(i64),
     DeleteTodoWithChildren(i64),
+    DisconnectSync,
     InstallUpdate {
         version: String,
         download_url: String,
@@ -199,6 +212,13 @@ enum Modal {
         startup_checked: bool,
         startup_disabled: bool,
         theme_popup_open: bool,
+        sync_token_draft: String,
+        sync_gist_draft: String,
+    },
+    PairPhone {
+        pairing_uri: String,
+        gist_id: String,
+        copied: bool,
     },
     DownloadingUpdate,
 }
@@ -239,6 +259,11 @@ pub struct ScriviApp {
     modals: Vec<(u64, Modal)>,
     next_modal_id: u64,
     updates: Option<UpdateController>,
+    sync: Option<SyncController>,
+    sync_api_base: String,
+    sync_status: SyncStatus,
+    last_synced_revision: u64,
+    pending_sync_push_at: Option<Instant>,
     theme_applied: String,
     should_close: bool,
     last_cursor_icon: CursorIcon,
@@ -252,6 +277,14 @@ impl ScriviApp {
         updates: Option<UpdateController>,
     ) -> Self {
         let pending_startup_pin = platform.supports_pin();
+        let sync_status = if db.sync_config().is_some() {
+            SyncStatus::Idle {
+                last_synced_ms: None,
+            }
+        } else {
+            SyncStatus::Disabled
+        };
+        let last_synced_revision = db.local_revision();
         Self {
             db: Some(db),
             platform,
@@ -281,11 +314,30 @@ impl ScriviApp {
             modals: Vec::new(),
             next_modal_id: 1,
             updates,
+            sync: None,
+            sync_api_base: DEFAULT_GITHUB_API_BASE.to_string(),
+            sync_status,
+            last_synced_revision,
+            pending_sync_push_at: None,
             theme_applied: String::new(),
             should_close: false,
             last_cursor_icon: CursorIcon::Default,
             snapshot: UiSnapshot::default(),
         }
+    }
+
+    pub fn with_sync(mut self, sync: Option<SyncController>) -> Self {
+        self.sync = sync;
+        self
+    }
+
+    pub fn with_sync_api_base(mut self, api_base: impl Into<String>) -> Self {
+        self.sync_api_base = api_base.into();
+        self
+    }
+
+    pub fn sync_status(&self) -> &SyncStatus {
+        &self.sync_status
     }
 
     pub fn startup_error(message: impl Into<String>) -> Self {
@@ -329,6 +381,11 @@ impl ScriviApp {
             )],
             next_modal_id: 2,
             updates: None,
+            sync: None,
+            sync_api_base: DEFAULT_GITHUB_API_BASE.to_string(),
+            sync_status: SyncStatus::Disabled,
+            last_synced_revision: 0,
+            pending_sync_push_at: None,
             theme_applied: String::new(),
             should_close: false,
             last_cursor_icon: CursorIcon::Default,
@@ -511,6 +568,112 @@ impl ScriviApp {
                         Err(err) => {
                             self.push_error(err);
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    fn poll_sync(&mut self, ctx: &egui::Context) {
+        let mut events = Vec::new();
+        if let Some(ctrl) = &self.sync {
+            while let Some(ev) = ctrl.try_recv() {
+                events.push(ev);
+            }
+        }
+
+        for ev in events {
+            match ev {
+                SyncEvent::Status(status) => {
+                    self.sync_status = status;
+                }
+                SyncEvent::Configured {
+                    config,
+                    merged,
+                    etag,
+                } => {
+                    let mut errs = Vec::new();
+                    let mut saved = false;
+                    if let Some(db) = self.db.as_mut() {
+                        match db.set_sync_config(Some(&config), etag.as_deref()) {
+                            Ok(()) => {
+                                saved = true;
+                                if let Err(err) = db.apply_sync_snapshot(&merged) {
+                                    errs.push(err.to_string());
+                                }
+                                self.last_synced_revision = db.local_revision();
+                                self.pending_sync_push_at = None;
+                            }
+                            Err(err) => errs.push(err.to_string()),
+                        }
+                    }
+                    for err in errs {
+                        self.push_error(err);
+                    }
+                    if saved {
+                        for (_, modal) in self.modals.iter_mut() {
+                            if let Modal::Settings {
+                                sync_token_draft,
+                                sync_gist_draft,
+                                ..
+                            } = modal
+                            {
+                                sync_token_draft.clear();
+                                sync_gist_draft.clear();
+                            }
+                        }
+                    }
+                }
+                SyncEvent::Merged { snapshot, etag } => {
+                    let mut errs = Vec::new();
+                    if let Some(db) = self.db.as_mut() {
+                        if let Err(err) = db.apply_sync_snapshot(&snapshot) {
+                            errs.push(err.to_string());
+                        }
+                        if let Err(err) = db.set_sync_etag(etag.as_deref()) {
+                            errs.push(err.to_string());
+                        }
+                        self.last_synced_revision = db.local_revision();
+                        self.pending_sync_push_at = None;
+                    }
+                    for err in errs {
+                        self.push_error(err);
+                    }
+                }
+                SyncEvent::ConfigureFailed(err) => {
+                    self.sync_status = SyncStatus::Error(err.clone());
+                    self.push_error(err);
+                }
+                SyncEvent::RequestSnapshot => {
+                    if let (Some(ctrl), Some(db)) = (&self.sync, &self.db) {
+                        if db.sync_config().is_some() {
+                            ctrl.send(SyncCommand::SyncNow {
+                                snapshot: db.export_sync_snapshot(),
+                                force_push: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if let (Some(ctrl), Some(db)) = (&self.sync, &self.db) {
+            if db.sync_config().is_some() {
+                let rev = db.local_revision();
+                if rev != self.last_synced_revision {
+                    self.last_synced_revision = rev;
+                    self.pending_sync_push_at = Some(Instant::now() + Duration::from_secs(2));
+                }
+                if let Some(deadline) = self.pending_sync_push_at {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        self.pending_sync_push_at = None;
+                        ctrl.send(SyncCommand::SyncNow {
+                            snapshot: db.export_sync_snapshot(),
+                            force_push: true,
+                        });
+                    } else {
+                        ctx.request_repaint_after(deadline.saturating_duration_since(now));
                     }
                 }
             }
@@ -793,6 +956,8 @@ impl ScriviApp {
             startup_checked,
             startup_disabled,
             theme_popup_open: false,
+            sync_token_draft: String::new(),
+            sync_gist_draft: String::new(),
         });
         if let Some(err) = read_err {
             self.push_error(err);
@@ -814,6 +979,7 @@ impl ScriviApp {
         }
 
         self.poll_updates(ctx);
+        self.poll_sync(ctx);
 
         let theme_name = self.current_theme_name().to_string();
         if self.theme_applied != theme_name {
@@ -2363,8 +2529,10 @@ impl ScriviApp {
                 startup_checked,
                 startup_disabled,
                 theme_popup_open,
+                sync_token_draft,
+                sync_gist_draft,
             } => {
-                ui.set_min_width(320.0_f32.min(max_modal_width));
+                ui.set_min_width(340.0_f32.min(max_modal_width));
                 if is_top {
                     self.snapshot.modal_title = Some("Settings".into());
                 }
@@ -2375,102 +2543,253 @@ impl ScriviApp {
                         .color(p.foreground),
                 );
                 ui.add_space(10.0);
-                ui.label(RichText::new("App theme").color(p.foreground));
-                ui.add_space(4.0);
 
-                let current_theme = self.current_theme_name().to_string();
-                let combo_resp = text_button_sized(
-                    ui,
-                    &format!("{current_theme}  ▾"),
-                    vec2(220.0, 36.0),
-                    ButtonImportance::Medium,
-                    theme_name,
-                );
-                if is_top {
-                    self.snapshot.modal_theme_combo_rect = Some(combo_resp.rect);
-                }
-                if combo_resp.clicked() {
-                    *theme_popup_open = !*theme_popup_open;
-                }
+                let max_settings_scroll = (ui.ctx().screen_rect().height() - 150.0).max(200.0);
+                ScrollArea::vertical()
+                    .id_salt("settings_modal_scroll")
+                    .max_height(max_settings_scroll)
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("App theme").color(p.foreground));
+                        ui.add_space(4.0);
 
-                if *theme_popup_open {
-                    ui.add_space(4.0);
-                    egui::Frame::new()
-                        .fill(p.surface)
-                        .stroke(Stroke::new(1.0_f32, p.border))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(6)
-                        .show(ui, |ui| {
-                            for &opt in APP_THEMES {
-                                let imp = if opt == current_theme {
-                                    ButtonImportance::High
-                                } else {
-                                    ButtonImportance::Low
-                                };
-                                let r = text_button_sized(
+                        let current_theme = self.current_theme_name().to_string();
+                        let combo_resp = text_button_sized(
+                            ui,
+                            &format!("{current_theme}  ▾"),
+                            vec2(220.0, 36.0),
+                            ButtonImportance::Medium,
+                            theme_name,
+                        );
+                        if is_top {
+                            self.snapshot.modal_theme_combo_rect = Some(combo_resp.rect);
+                        }
+                        if combo_resp.clicked() {
+                            *theme_popup_open = !*theme_popup_open;
+                        }
+
+                        if *theme_popup_open {
+                            ui.add_space(4.0);
+                            egui::Frame::new()
+                                .fill(p.surface)
+                                .stroke(Stroke::new(1.0_f32, p.border))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(6)
+                                .show(ui, |ui| {
+                                    for &opt in APP_THEMES {
+                                        let imp = if opt == current_theme {
+                                            ButtonImportance::High
+                                        } else {
+                                            ButtonImportance::Low
+                                        };
+                                        let r = text_button_sized(
+                                            ui,
+                                            opt,
+                                            vec2(208.0, 32.0),
+                                            imp,
+                                            theme_name,
+                                        );
+                                        if is_top {
+                                            self.snapshot
+                                                .modal_theme_items
+                                                .push((opt.to_string(), r.rect));
+                                        }
+                                        if r.clicked() {
+                                            *theme_popup_open = false;
+                                            *out = Some(ModalResult::SelectTheme(opt.to_string()));
+                                        }
+                                    }
+                                });
+                        }
+
+                        if self.platform.supports_startup() {
+                            ui.add_space(12.0);
+                            let mut checked = *startup_checked;
+                            let check_resp = ui.horizontal(|ui| {
+                                let (box_rect, _) =
+                                    ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+                                let mut full_rect = box_rect;
+                                let resp = ui.add_enabled_ui(!*startup_disabled, |ui| {
+                                    let label_resp = ui.add(
+                                        egui::Label::new(
+                                            RichText::new("Start Scrivi when I sign in").color(
+                                                if *startup_disabled {
+                                                    p.muted
+                                                } else {
+                                                    p.foreground
+                                                },
+                                            ),
+                                        )
+                                        .sense(Sense::click()),
+                                    );
+                                    full_rect = box_rect.union(label_resp.rect);
+                                    let check_id = Id::new("settings_startup_check");
+                                    let box_resp = todo_checkbox_enabled(
+                                        ui,
+                                        box_rect,
+                                        check_id,
+                                        checked,
+                                        !*startup_disabled,
+                                        theme_name,
+                                    );
+                                    let clicked = box_resp.clicked() || label_resp.clicked();
+                                    if label_resp.hovered() && !*startup_disabled {
+                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                    }
+                                    clicked
+                                });
+                                if resp.inner {
+                                    checked = !checked;
+                                }
+                                (full_rect, resp.inner)
+                            });
+                            if is_top {
+                                self.snapshot.modal_startup_check_rect = Some(check_resp.inner.0);
+                                self.snapshot.modal_startup_disabled = *startup_disabled;
+                                self.snapshot.modal_startup_checked = *startup_checked;
+                            }
+                            if check_resp.inner.1 && !*startup_disabled {
+                                *out = Some(ModalResult::ToggleStartup(checked));
+                            }
+                        }
+
+                        ui.add_space(12.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("Cloud Sync (GitHub Gist)")
+                                .strong()
+                                .color(p.foreground),
+                        );
+                        ui.add_space(4.0);
+
+                        let sync_config = self.db.as_ref().and_then(MemoryDb::sync_config);
+                        if let Some(cfg) = sync_config {
+                            let status_text = match &self.sync_status {
+                                SyncStatus::Disabled => "Disabled".to_string(),
+                                SyncStatus::Idle {
+                                    last_synced_ms: Some(_),
+                                } => "Synced".to_string(),
+                                SyncStatus::Idle {
+                                    last_synced_ms: None,
+                                } => "Connected".to_string(),
+                                SyncStatus::Syncing => "Syncing...".to_string(),
+                                SyncStatus::Error(err) => format!("Sync error: {err}"),
+                            };
+                            if is_top {
+                                self.snapshot.modal_sync_status = Some(status_text.clone());
+                            }
+                            let status_color = if matches!(self.sync_status, SyncStatus::Error(_)) {
+                                Color32::from_rgb(225, 85, 95)
+                            } else {
+                                p.muted
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "Status: {status_text} · Gist: {}",
+                                        cfg.gist_id
+                                    ))
+                                    .size(FONT_SIZE_SMALL)
+                                    .color(status_color),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(8.0);
+                            ui.horizontal_wrapped(|ui| {
+                                let sync_now = text_button(
                                     ui,
-                                    opt,
-                                    vec2(208.0, 32.0),
-                                    imp,
+                                    "Sync now",
+                                    ButtonImportance::Medium,
+                                    theme_name,
+                                );
+                                let pair_btn = text_button(
+                                    ui,
+                                    "Pair Phone (QR)",
+                                    ButtonImportance::High,
+                                    theme_name,
+                                );
+                                let disconnect = text_button(
+                                    ui,
+                                    "Disconnect",
+                                    ButtonImportance::Medium,
                                     theme_name,
                                 );
                                 if is_top {
                                     self.snapshot
-                                        .modal_theme_items
-                                        .push((opt.to_string(), r.rect));
+                                        .modal_buttons
+                                        .push(("Sync now".into(), sync_now.rect));
+                                    self.snapshot
+                                        .modal_buttons
+                                        .push(("Pair Phone (QR)".into(), pair_btn.rect));
+                                    self.snapshot
+                                        .modal_buttons
+                                        .push(("Disconnect".into(), disconnect.rect));
                                 }
-                                if r.clicked() {
-                                    *theme_popup_open = false;
-                                    *out = Some(ModalResult::SelectTheme(opt.to_string()));
+                                if sync_now.clicked() {
+                                    *out = Some(ModalResult::SyncNow);
+                                } else if pair_btn.clicked() {
+                                    *out = Some(ModalResult::OpenPairPhone);
+                                } else if disconnect.clicked() {
+                                    *out = Some(ModalResult::ConfirmDisconnectSync);
                                 }
+                            });
+                        } else {
+                            if is_top {
+                                self.snapshot.modal_sync_status = Some("Not connected".into());
                             }
-                        });
-                }
-
-                if self.platform.supports_startup() {
-                    ui.add_space(12.0);
-                    let mut checked = *startup_checked;
-                    let check_resp = ui.horizontal(|ui| {
-                        let (box_rect, _) =
-                            ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
-                        let mut full_rect = box_rect;
-                        let resp = ui.add_enabled_ui(!*startup_disabled, |ui| {
-                            let label_resp = ui.add(
+                            ui.add(
                                 egui::Label::new(
-                                    RichText::new("Start Scrivi when I sign in").color(
-                                        if *startup_disabled {
-                                            p.muted
-                                        } else {
-                                            p.foreground
-                                        },
-                                    ),
+                                    RichText::new(
+                                        "Create a GitHub token with only the 'gist' scope to sync with Android.",
+                                    )
+                                    .size(FONT_SIZE_SMALL)
+                                    .color(p.muted),
                                 )
-                                .sense(Sense::click()),
+                                .wrap(),
                             );
-                            full_rect = box_rect.union(label_resp.rect);
-                            let check_id = Id::new("settings_startup_check");
-                            let box_resp =
-                                todo_checkbox_enabled(ui, box_rect, check_id, checked, !*startup_disabled, theme_name);
-                            let clicked = box_resp.clicked() || label_resp.clicked();
-                            if label_resp.hovered() && !*startup_disabled {
-                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            ui.add_space(6.0);
+                            let input_w = (ui.available_width() - SINGLELINE_TEXTBOX_MARGIN.sum().x)
+                                .clamp(180.0, 340.0);
+                            let token_out = TextEdit::singleline(sync_token_draft)
+                                .id(Id::new("settings_sync_token"))
+                                .password(true)
+                                .font(FontId::proportional(FONT_SIZE_BODY))
+                                .hint_text("GitHub token (gist scope)")
+                                .desired_width(input_w)
+                                .margin(SINGLELINE_TEXTBOX_MARGIN)
+                                .show(ui);
+                            ui.add_space(6.0);
+                            let gist_out = TextEdit::singleline(sync_gist_draft)
+                                .id(Id::new("settings_sync_gist"))
+                                .font(FontId::proportional(FONT_SIZE_BODY))
+                                .hint_text("Existing Gist ID (optional)")
+                                .desired_width(input_w)
+                                .margin(SINGLELINE_TEXTBOX_MARGIN)
+                                .show(ui);
+                            if is_top {
+                                self.snapshot.modal_sync_token_rect = Some(token_out.response.rect);
+                                self.snapshot.modal_sync_gist_rect = Some(gist_out.response.rect);
                             }
-                            clicked
-                        });
-                        if resp.inner {
-                            checked = !checked;
+                            ui.add_space(8.0);
+                            let enable_btn = text_button(
+                                ui,
+                                "Enable Sync",
+                                ButtonImportance::High,
+                                theme_name,
+                            );
+                            if is_top {
+                                self.snapshot
+                                    .modal_buttons
+                                    .push(("Enable Sync".into(), enable_btn.rect));
+                            }
+                            if enable_btn.clicked() {
+                                *out = Some(ModalResult::EnableSync {
+                                    token: sync_token_draft.clone(),
+                                    gist_id: sync_gist_draft.clone(),
+                                });
+                            }
                         }
-                        (full_rect, resp.inner)
                     });
-                    if is_top {
-                        self.snapshot.modal_startup_check_rect = Some(check_resp.inner.0);
-                        self.snapshot.modal_startup_disabled = *startup_disabled;
-                        self.snapshot.modal_startup_checked = *startup_checked;
-                    }
-                    if check_resp.inner.1 && !*startup_disabled {
-                        *out = Some(ModalResult::ToggleStartup(checked));
-                    }
-                }
 
                 ui.add_space(14.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2482,6 +2801,80 @@ impl ScriviApp {
                     }
                     if close.clicked() {
                         *out = Some(ModalResult::CloseTop { close_app: false });
+                    }
+                });
+            }
+            Modal::PairPhone {
+                pairing_uri,
+                gist_id,
+                copied,
+            } => {
+                ui.set_min_width(300.0_f32.min(max_modal_width));
+                if is_top {
+                    self.snapshot.modal_title = Some("Pair Phone".into());
+                }
+                ui.label(
+                    RichText::new("Pair Phone")
+                        .size(FONT_SIZE_HEADING)
+                        .strong()
+                        .color(p.foreground),
+                );
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("Scan this QR code in Scrivi on Android to sync your todos.")
+                            .color(p.muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(10.0);
+
+                let qr_side = 220.0_f32.min((max_modal_width - 24.0).max(120.0));
+                let qr_rect = ui
+                    .vertical_centered(|ui| {
+                        let (rect, _) =
+                            ui.allocate_exact_size(vec2(qr_side, qr_side), Sense::hover());
+                        if let Ok(code) = qrcode::QrCode::new(pairing_uri.as_bytes()) {
+                            paint_qr_code(ui, rect, &code);
+                        }
+                        rect
+                    })
+                    .inner;
+                if is_top {
+                    self.snapshot.modal_qr_rect = Some(qr_rect);
+                }
+
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(format!("Gist ID: {gist_id}"))
+                        .size(FONT_SIZE_SMALL)
+                        .color(p.muted),
+                );
+                ui.add_space(12.0);
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let close = text_button(ui, "Close", ButtonImportance::Medium, theme_name);
+                    ui.add_space(6.0);
+                    let copy_label = if *copied {
+                        "Copied!"
+                    } else {
+                        "Copy pairing code"
+                    };
+                    let copy_btn =
+                        text_button(ui, copy_label, ButtonImportance::High, theme_name);
+                    if is_top {
+                        self.snapshot
+                            .modal_buttons
+                            .push(("Close".into(), close.rect));
+                        self.snapshot
+                            .modal_buttons
+                            .push((copy_label.into(), copy_btn.rect));
+                    }
+                    if close.clicked() {
+                        *out = Some(ModalResult::CloseTop { close_app: false });
+                    } else if copy_btn.clicked() {
+                        ui.ctx().copy_text(pairing_uri.clone());
+                        *copied = true;
                     }
                 });
             }
@@ -2530,6 +2923,19 @@ impl ScriviApp {
                                 self.push_error(err.to_string());
                             }
                         }
+                    }
+                    ConfirmKind::DisconnectSync => {
+                        if let Some(db) = self.db.as_mut() {
+                            if let Err(err) = db.set_sync_config(None, None) {
+                                self.push_error(err.to_string());
+                                return;
+                            }
+                        }
+                        if let Some(ctrl) = &self.sync {
+                            ctrl.send(SyncCommand::Disconnect);
+                        }
+                        self.pending_sync_push_at = None;
+                        self.sync_status = SyncStatus::Disabled;
                     }
                     ConfirmKind::InstallUpdate { download_url, .. } => {
                         self.push_modal(Modal::DownloadingUpdate);
@@ -2611,6 +3017,72 @@ impl ScriviApp {
                     self.push_error(err);
                 }
             },
+            ModalResult::EnableSync { token, gist_id } => {
+                let Some(db) = self.db.as_ref() else {
+                    return;
+                };
+                let snapshot = db.export_sync_snapshot();
+                if self.sync.is_none() {
+                    let ctrl = SyncController::start(
+                        ctx.clone(),
+                        None,
+                        None,
+                        snapshot.clone(),
+                        self.sync_api_base.clone(),
+                    );
+                    self.sync = Some(ctrl);
+                }
+                if let Some(ctrl) = &self.sync {
+                    ctrl.send(SyncCommand::Configure {
+                        token,
+                        gist_id: if gist_id.trim().is_empty() {
+                            None
+                        } else {
+                            Some(gist_id)
+                        },
+                        snapshot,
+                    });
+                }
+            }
+            ModalResult::SyncNow => {
+                if let Some(db) = self.db.as_ref() {
+                    if db.sync_config().is_some() {
+                        let snapshot = db.export_sync_snapshot();
+                        if self.sync.is_none() {
+                            let ctrl = SyncController::start(
+                                ctx.clone(),
+                                db.sync_config(),
+                                db.sync_etag().map(str::to_string),
+                                snapshot,
+                                self.sync_api_base.clone(),
+                            );
+                            self.sync = Some(ctrl);
+                        } else if let Some(ctrl) = &self.sync {
+                            ctrl.send(SyncCommand::SyncNow {
+                                snapshot,
+                                force_push: false,
+                            });
+                        }
+                    }
+                }
+            }
+            ModalResult::OpenPairPhone => {
+                if let Some(cfg) = self.db.as_ref().and_then(MemoryDb::sync_config) {
+                    let pairing_uri = format_pairing_uri(&cfg.token, &cfg.gist_id);
+                    self.push_modal(Modal::PairPhone {
+                        pairing_uri,
+                        gist_id: cfg.gist_id,
+                        copied: false,
+                    });
+                }
+            }
+            ModalResult::ConfirmDisconnectSync => {
+                self.push_modal(Modal::Confirm {
+                    title: "Disconnect sync?".into(),
+                    message: "Stop syncing with GitHub Gist? Your local todos will be kept.".into(),
+                    kind: ConfirmKind::DisconnectSync,
+                });
+            }
         }
     }
 }
@@ -2622,6 +3094,9 @@ impl eframe::App for ScriviApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if let Some(ctrl) = &self.updates {
+            ctrl.cancel();
+        }
+        if let Some(ctrl) = &self.sync {
             ctrl.cancel();
         }
         if let Some(db) = self.db.as_mut() {
@@ -2656,6 +3131,10 @@ enum ModalResult {
     SaveTodoEdit { todo_id: i64, title: String },
     SelectTheme(String),
     ToggleStartup(bool),
+    EnableSync { token: String, gist_id: String },
+    SyncNow,
+    OpenPairPhone,
+    ConfirmDisconnectSync,
 }
 
 pub fn render_multiline_submit_entry(
@@ -2895,6 +3374,30 @@ fn paint_corner_resize_grip(ui: &Ui, clip_rect: Rect, handle_rect: Rect, color: 
     let stroke = Stroke::new(1.5_f32, color);
     painter.line_segment([pos2(r - 11.0, b - 3.0), pos2(r - 3.0, b - 11.0)], stroke);
     painter.line_segment([pos2(r - 7.0, b - 3.0), pos2(r - 3.0, b - 7.0)], stroke);
+}
+
+fn paint_qr_code(ui: &Ui, rect: Rect, code: &qrcode::QrCode) {
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(6), Color32::WHITE);
+    let width = code.width();
+    let quiet = 4usize;
+    let total = width + quiet * 2;
+    let cell = rect.width() / (total as f32);
+    for y in 0..width {
+        for x in 0..width {
+            if code[(x, y)] == qrcode::Color::Dark {
+                let x0 = rect.left() + (x + quiet) as f32 * cell;
+                let y0 = rect.top() + (y + quiet) as f32 * cell;
+                let x1 = rect.left() + (x + quiet + 1) as f32 * cell;
+                let y1 = rect.top() + (y + quiet + 1) as f32 * cell;
+                painter.rect_filled(
+                    Rect::from_min_max(pos2(x0, y0), pos2(x1, y1)),
+                    CornerRadius::ZERO,
+                    Color32::BLACK,
+                );
+            }
+        }
+    }
 }
 
 fn button_colors(
