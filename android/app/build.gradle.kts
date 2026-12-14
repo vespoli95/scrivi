@@ -89,6 +89,10 @@ android {
             isIncludeAndroidResources = true
             all {
                 it.jvmArgs("-Xmx2048m")
+                it.systemProperty(
+                    "scrivi.screenshots.dir",
+                    rootProject.projectDir.parentFile.resolve("screenshots").absolutePath
+                )
             }
         }
     }

@@ -145,7 +145,7 @@ cd android
 ./gradlew testDebugUnitTest assembleRelease
 ```
 
-Compose UI tests render PNG screenshots to `android/app/build/outputs/screenshots/`.
+Compose UI tests render PNG screenshots to `screenshots/` at the repository root (gitignored and excluded from releases).
 
 ## Windows installation and automatic updates
 

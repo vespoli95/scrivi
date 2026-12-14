@@ -52,7 +52,9 @@ class MainScreenUiTest {
 
     private fun saveScreenshot(filename: String) {
         composeRule.waitForIdle()
-        val outDir = File("build/outputs/screenshots").apply { mkdirs() }
+        val outDir = File(
+            System.getProperty("scrivi.screenshots.dir") ?: "../../screenshots"
+        ).apply { mkdirs() }
         val file = File(outDir, filename)
         val bitmap = try {
             composeRule.onRoot().captureToImage().asAndroidBitmap()
