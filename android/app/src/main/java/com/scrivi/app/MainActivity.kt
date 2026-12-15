@@ -31,6 +31,7 @@ import com.scrivi.app.data.Todo
 import com.scrivi.app.sync.SecureCredentials
 import com.scrivi.app.sync.SyncManager
 import com.scrivi.app.ui.MainScreen
+import com.scrivi.app.ui.ScriviTheme
 import com.scrivi.app.ui.SettingsDialog
 import com.scrivi.app.ui.scriviPalette
 import com.scrivi.app.updates.AndroidUpdateInfo
@@ -124,207 +125,209 @@ class MainActivity : ComponentActivity() {
             val state = uiState.value
             val palette = scriviPalette(state.themeName)
 
-            if (!state.loaded) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(palette.background)
-                )
-                return@setContent
-            }
+            ScriviTheme(state.themeName) {
+                if (!state.loaded) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(palette.background)
+                    )
+                    return@ScriviTheme
+                }
 
-            val syncState by syncManager.state.collectAsState()
-            val syncCredentials by syncManager.credentialsState.collectAsState()
-            var showSettings by remember { mutableStateOf(false) }
+                val syncState by syncManager.state.collectAsState()
+                val syncCredentials by syncManager.credentialsState.collectAsState()
+                var showSettings by remember { mutableStateOf(false) }
 
-            val onRefreshSync = remember { { syncManager.syncNow(forcePush = false) } }
-            val onOpenSettings = remember { { showSettings = true } }
-            val onAddCategory = remember {
-                { name: String, icon: String ->
-                    runDbAction { db.addCategory(name, icon) }
-                }
-            }
-            val onSetCategoryIcon = remember {
-                { id: Long, icon: String ->
-                    runDbAction { db.setCategoryIcon(id, icon) }
-                }
-            }
-            val onSetCategoryColor = remember {
-                { id: Long, color: String ->
-                    runDbAction { db.setCategoryColor(id, color) }
-                }
-            }
-            val onMoveCategory = remember {
-                { id: Long, idx: Int ->
-                    runDbAction { db.moveCategory(id, idx) }
-                }
-            }
-            val onDeleteCategory = remember {
-                { id: Long ->
-                    runDbAction { db.deleteCategory(id) }
-                }
-            }
-            val onAddTodo = remember {
-                { catId: Long, title: String ->
-                    runDbAction { db.addTodo(title, catId) }
-                }
-            }
-            val onToggleTodoDone = remember {
-                { id: Long, done: Boolean ->
-                    runDbAction(optimistic = { cur -> optimisticToggleDone(cur, id, done) }) {
-                        db.setDone(id, done)
+                val onRefreshSync = remember { { syncManager.syncNow(forcePush = false) } }
+                val onOpenSettings = remember { { showSettings = true } }
+                val onAddCategory = remember {
+                    { name: String, icon: String ->
+                        runDbAction { db.addCategory(name, icon) }
                     }
                 }
-            }
-            val onToggleTodoPriority = remember {
-                { id: Long, high: Boolean ->
-                    runDbAction(optimistic = { cur -> optimisticTogglePriority(cur, id, high) }) {
-                        db.setHighPriority(id, high)
+                val onSetCategoryIcon = remember {
+                    { id: Long, icon: String ->
+                        runDbAction { db.setCategoryIcon(id, icon) }
                     }
                 }
-            }
-            val onEditTodo = remember {
-                { id: Long, title: String ->
-                    runDbAction { db.setTitle(id, title) }
+                val onSetCategoryColor = remember {
+                    { id: Long, color: String ->
+                        runDbAction { db.setCategoryColor(id, color) }
+                    }
                 }
-            }
-            val onMoveTodo = remember {
-                { id: Long, catId: Long, parentId: Long?, index: Int ->
-                    runDbAction { db.moveTodoTo(id, catId, parentId, index) }
+                val onMoveCategory = remember {
+                    { id: Long, idx: Int ->
+                        runDbAction { db.moveCategory(id, idx) }
+                    }
                 }
-            }
-            val onDeleteTodo = remember {
-                { id: Long ->
-                    runDbAction { db.deleteTodo(id) }
+                val onDeleteCategory = remember {
+                    { id: Long ->
+                        runDbAction { db.deleteCategory(id) }
+                    }
                 }
-            }
+                val onAddTodo = remember {
+                    { catId: Long, title: String ->
+                        runDbAction { db.addTodo(title, catId) }
+                    }
+                }
+                val onToggleTodoDone = remember {
+                    { id: Long, done: Boolean ->
+                        runDbAction(optimistic = { cur -> optimisticToggleDone(cur, id, done) }) {
+                            db.setDone(id, done)
+                        }
+                    }
+                }
+                val onToggleTodoPriority = remember {
+                    { id: Long, high: Boolean ->
+                        runDbAction(optimistic = { cur -> optimisticTogglePriority(cur, id, high) }) {
+                            db.setHighPriority(id, high)
+                        }
+                    }
+                }
+                val onEditTodo = remember {
+                    { id: Long, title: String ->
+                        runDbAction { db.setTitle(id, title) }
+                    }
+                }
+                val onMoveTodo = remember {
+                    { id: Long, catId: Long, parentId: Long?, index: Int ->
+                        runDbAction { db.moveTodoTo(id, catId, parentId, index) }
+                    }
+                }
+                val onDeleteTodo = remember {
+                    { id: Long ->
+                        runDbAction { db.deleteTodo(id) }
+                    }
+                }
 
-            MainScreen(
-                themeName = state.themeName,
-                categories = state.categories,
-                todos = state.todos,
-                syncState = syncState,
-                onRefreshSync = onRefreshSync,
-                onOpenSettings = onOpenSettings,
-                onAddCategory = onAddCategory,
-                onSetCategoryIcon = onSetCategoryIcon,
-                onSetCategoryColor = onSetCategoryColor,
-                onMoveCategory = onMoveCategory,
-                onDeleteCategory = onDeleteCategory,
-                onAddTodo = onAddTodo,
-                onToggleTodoDone = onToggleTodoDone,
-                onToggleTodoPriority = onToggleTodoPriority,
-                onEditTodo = onEditTodo,
-                onMoveTodo = onMoveTodo,
-                onDeleteTodo = onDeleteTodo,
-            )
-
-            if (showSettings) {
-                SettingsDialog(
+                MainScreen(
                     themeName = state.themeName,
-                    credentials = syncCredentials,
+                    categories = state.categories,
+                    todos = state.todos,
                     syncState = syncState,
-                    checkingUpdate = checkingUpdate.value,
-                    onSelectTheme = { theme ->
-                        runDbAction(optimistic = { cur -> cur.copy(themeName = theme) }) {
-                            db.setAppTheme(theme)
-                        }
-                    },
-                    onScanQr = {
-                        cameraPermissionLauncher.launch(android.Manifest.permission.CAMERA)
-                    },
-                    onPairCode = { code ->
-                        syncManager.pairWithUri(code) { err -> errorMessage.value = err }
-                    },
-                    onConfigureManual = { token, gist ->
-                        syncManager.configure(token, gist) { err -> errorMessage.value = err }
-                    },
-                    onSyncNow = { syncManager.syncNow(forcePush = false) },
-                    onDisconnect = { syncManager.disconnect() },
-                    onCheckForUpdates = { checkForUpdatesManually() },
-                    onDismiss = { showSettings = false },
+                    onRefreshSync = onRefreshSync,
+                    onOpenSettings = onOpenSettings,
+                    onAddCategory = onAddCategory,
+                    onSetCategoryIcon = onSetCategoryIcon,
+                    onSetCategoryColor = onSetCategoryColor,
+                    onMoveCategory = onMoveCategory,
+                    onDeleteCategory = onDeleteCategory,
+                    onAddTodo = onAddTodo,
+                    onToggleTodoDone = onToggleTodoDone,
+                    onToggleTodoPriority = onToggleTodoPriority,
+                    onEditTodo = onEditTodo,
+                    onMoveTodo = onMoveTodo,
+                    onDeleteTodo = onDeleteTodo,
                 )
-            }
 
-            errorMessage.value?.let { msg ->
-                AlertDialog(
-                    onDismissRequest = { errorMessage.value = null },
-                    containerColor = palette.overlay,
-                    titleContentColor = palette.foreground,
-                    textContentColor = palette.foreground,
-                    title = { Text("Error") },
-                    text = { Text(msg) },
-                    confirmButton = {
-                        TextButton(onClick = { errorMessage.value = null }) {
-                            Text("OK", color = palette.primary)
-                        }
-                    },
-                )
-            }
-
-            availableUpdate.value?.let { info ->
-                AlertDialog(
-                    onDismissRequest = {
-                        if (!downloadingUpdate.value) {
-                            declinedVersion = info.version
-                            availableUpdate.value = null
-                        }
-                    },
-                    containerColor = palette.overlay,
-                    titleContentColor = palette.foreground,
-                    textContentColor = palette.foreground,
-                    title = { Text("Update available") },
-                    text = {
-                        Text(
-                            if (downloadingUpdate.value) {
-                                "Downloading and verifying scrivi ${info.version}..."
-                            } else {
-                                "scrivi ${info.version} is available (installed: ${BuildConfig.APP_VERSION}).\nDownload and install now? Your todos will be kept."
+                if (showSettings) {
+                    SettingsDialog(
+                        themeName = state.themeName,
+                        credentials = syncCredentials,
+                        syncState = syncState,
+                        checkingUpdate = checkingUpdate.value,
+                        onSelectTheme = { theme ->
+                            runDbAction(optimistic = { cur -> cur.copy(themeName = theme) }) {
+                                db.setAppTheme(theme)
                             }
-                        )
-                    },
-                    confirmButton = {
-                        Button(
-                            enabled = !downloadingUpdate.value,
-                            onClick = {
-                                downloadingUpdate.value = true
-                                lifecycleScope.launch {
-                                    try {
-                                        val apk = apkUpdater.downloadAndVerifyApk(
-                                            applicationContext,
-                                            info.downloadUrl
-                                        )
-                                        downloadingUpdate.value = false
-                                        availableUpdate.value = null
-                                        startActivity(
-                                            apkUpdater.createInstallIntent(applicationContext, apk)
-                                        )
-                                    } catch (e: Exception) {
-                                        downloadingUpdate.value = false
-                                        availableUpdate.value = null
-                                        errorMessage.value = e.message ?: "Failed to install update"
-                                    }
-                                }
-                            },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = palette.primary,
-                                contentColor = palette.onPrimary,
-                            ),
-                        ) {
-                            Text(if (downloadingUpdate.value) "Downloading..." else "Install")
-                        }
-                    },
-                    dismissButton = {
-                        if (!downloadingUpdate.value) {
-                            TextButton(onClick = {
+                        },
+                        onScanQr = {
+                            cameraPermissionLauncher.launch(android.Manifest.permission.CAMERA)
+                        },
+                        onPairCode = { code ->
+                            syncManager.pairWithUri(code) { err -> errorMessage.value = err }
+                        },
+                        onConfigureManual = { token, gist ->
+                            syncManager.configure(token, gist) { err -> errorMessage.value = err }
+                        },
+                        onSyncNow = { syncManager.syncNow(forcePush = false) },
+                        onDisconnect = { syncManager.disconnect() },
+                        onCheckForUpdates = { checkForUpdatesManually() },
+                        onDismiss = { showSettings = false },
+                    )
+                }
+
+                errorMessage.value?.let { msg ->
+                    AlertDialog(
+                        onDismissRequest = { errorMessage.value = null },
+                        containerColor = palette.overlay,
+                        titleContentColor = palette.foreground,
+                        textContentColor = palette.foreground,
+                        title = { Text("Error") },
+                        text = { Text(msg) },
+                        confirmButton = {
+                            TextButton(onClick = { errorMessage.value = null }) {
+                                Text("OK", color = palette.primary)
+                            }
+                        },
+                    )
+                }
+
+                availableUpdate.value?.let { info ->
+                    AlertDialog(
+                        onDismissRequest = {
+                            if (!downloadingUpdate.value) {
                                 declinedVersion = info.version
                                 availableUpdate.value = null
-                            }) {
-                                Text("Later", color = palette.muted)
                             }
-                        }
-                    },
-                )
+                        },
+                        containerColor = palette.overlay,
+                        titleContentColor = palette.foreground,
+                        textContentColor = palette.foreground,
+                        title = { Text("Update available") },
+                        text = {
+                            Text(
+                                if (downloadingUpdate.value) {
+                                    "Downloading and verifying scrivi ${info.version}..."
+                                } else {
+                                    "scrivi ${info.version} is available (installed: ${BuildConfig.APP_VERSION}).\nDownload and install now? Your todos will be kept."
+                                }
+                            )
+                        },
+                        confirmButton = {
+                            Button(
+                                enabled = !downloadingUpdate.value,
+                                onClick = {
+                                    downloadingUpdate.value = true
+                                    lifecycleScope.launch {
+                                        try {
+                                            val apk = apkUpdater.downloadAndVerifyApk(
+                                                applicationContext,
+                                                info.downloadUrl
+                                            )
+                                            downloadingUpdate.value = false
+                                            availableUpdate.value = null
+                                            startActivity(
+                                                apkUpdater.createInstallIntent(applicationContext, apk)
+                                            )
+                                        } catch (e: Exception) {
+                                            downloadingUpdate.value = false
+                                            availableUpdate.value = null
+                                            errorMessage.value = e.message ?: "Failed to install update"
+                                        }
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = palette.primary,
+                                    contentColor = palette.onPrimary,
+                                ),
+                            ) {
+                                Text(if (downloadingUpdate.value) "Downloading..." else "Install")
+                            }
+                        },
+                        dismissButton = {
+                            if (!downloadingUpdate.value) {
+                                TextButton(onClick = {
+                                    declinedVersion = info.version
+                                    availableUpdate.value = null
+                                }) {
+                                    Text("Later", color = palette.muted)
+                                }
+                            }
+                        },
+                    )
+                }
             }
         }
     }

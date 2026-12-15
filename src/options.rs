@@ -65,22 +65,95 @@ pub fn pinned_inner_size(work_area: Option<WorkArea>, pixels_per_point: f32) -> 
     egui::vec2(width, height)
 }
 
+pub fn windows_min_inner_size(work_area: Option<WorkArea>, pixels_per_point: f32) -> egui::Vec2 {
+    pinned_inner_size(work_area, pixels_per_point)
+}
+
+pub fn clamp_inner_size(size: egui::Vec2, min_size: egui::Vec2) -> egui::Vec2 {
+    let x = if size.x.is_finite() {
+        size.x.max(min_size.x)
+    } else {
+        min_size.x
+    };
+    let y = if size.y.is_finite() {
+        size.y.max(min_size.y)
+    } else {
+        min_size.y
+    };
+    egui::vec2(x, y)
+}
+
+pub fn clamp_window_rect(
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    min_width_px: i32,
+    min_height_px: i32,
+) -> (i32, i32, i32, i32) {
+    let min_w = min_width_px.max(0);
+    let min_h = min_height_px.max(0);
+    let width = right.saturating_sub(left);
+    let height = bottom.saturating_sub(top);
+    let clamped_right = if width < min_w {
+        left.saturating_add(min_w)
+    } else {
+        right
+    };
+    let clamped_bottom = if height < min_h {
+        top.saturating_add(min_h)
+    } else {
+        bottom
+    };
+    (left, top, clamped_right, clamped_bottom)
+}
+
+pub fn enforce_min_window_commands(
+    current_inner_size: Option<egui::Vec2>,
+    min_size: egui::Vec2,
+    minimized: bool,
+    maximized: bool,
+    min_size_needs_sync: bool,
+) -> Vec<egui::ViewportCommand> {
+    if minimized || maximized {
+        return Vec::new();
+    }
+    let mut cmds = Vec::new();
+    if min_size_needs_sync {
+        cmds.push(egui::ViewportCommand::MinInnerSize(min_size));
+    }
+    if let Some(cur) = current_inner_size {
+        let too_small = !cur.x.is_finite()
+            || !cur.y.is_finite()
+            || cur.x + 2.0 < min_size.x
+            || cur.y + 2.0 < min_size.y;
+        if too_small {
+            if !min_size_needs_sync {
+                cmds.push(egui::ViewportCommand::MinInnerSize(min_size));
+            }
+            cmds.push(egui::ViewportCommand::InnerSize(clamp_inner_size(
+                cur, min_size,
+            )));
+        }
+    }
+    cmds
+}
+
 pub fn pin_viewport_commands(
     work_area: Option<WorkArea>,
     pixels_per_point: f32,
     was_maximized: bool,
 ) -> Vec<egui::ViewportCommand> {
-    let mut cmds = Vec::with_capacity(4);
+    let pinned_size = pinned_inner_size(work_area, pixels_per_point);
+    let mut cmds = Vec::with_capacity(5);
     if was_maximized {
         cmds.push(egui::ViewportCommand::Maximized(false));
     }
     cmds.push(egui::ViewportCommand::WindowLevel(
         egui::WindowLevel::AlwaysOnTop,
     ));
-    cmds.push(egui::ViewportCommand::InnerSize(pinned_inner_size(
-        work_area,
-        pixels_per_point,
-    )));
+    cmds.push(egui::ViewportCommand::MinInnerSize(pinned_size));
+    cmds.push(egui::ViewportCommand::InnerSize(pinned_size));
     cmds.push(egui::ViewportCommand::OuterPosition(pinned_outer_position(
         work_area,
         pixels_per_point,
@@ -91,6 +164,7 @@ pub fn pin_viewport_commands(
 pub fn unpin_viewport_commands(
     saved: Option<SavedWindowBounds>,
     restored_native_placement: bool,
+    min_size: egui::Vec2,
 ) -> Vec<egui::ViewportCommand> {
     let mut cmds = Vec::with_capacity(4);
     cmds.push(egui::ViewportCommand::WindowLevel(
@@ -99,7 +173,9 @@ pub fn unpin_viewport_commands(
     if let Some(bounds) = saved {
         if !restored_native_placement {
             if let Some(size) = bounds.inner_size {
-                cmds.push(egui::ViewportCommand::InnerSize(size));
+                cmds.push(egui::ViewportCommand::InnerSize(clamp_inner_size(
+                    size, min_size,
+                )));
             }
             if let Some(pos) = bounds.outer_pos {
                 cmds.push(egui::ViewportCommand::OuterPosition(pos));
@@ -148,6 +224,7 @@ pub trait WindowPlatform {
     fn set_pinned_on_startup(&mut self, ctx: &egui::Context) -> Result<(), String> {
         self.set_pinned(ctx, true)
     }
+    fn enforce_min_window_size(&mut self, _ctx: &egui::Context) {}
     fn supports_startup(&self) -> bool;
     fn startup_enabled(&mut self) -> Result<bool, String>;
     fn set_startup(&mut self, enabled: bool) -> Result<(), String>;
@@ -216,15 +293,19 @@ mod windows_impl {
         REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, GetWindowPlacement, IsZoomed, LoadImageW, SendMessageW,
-        SetWindowPlacement, SetWindowPos, ShowWindow, SystemParametersInfoW, ICON_BIG, ICON_SMALL,
-        IMAGE_ICON, LR_SHARED, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SPI_GETWORKAREA,
-        SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, WINDOWPLACEMENT, WM_SETICON,
+        GetSystemMetrics, GetWindowPlacement, IsIconic, IsWindowVisible, IsZoomed, LoadImageW,
+        SendMessageW, SetWindowPlacement, SetWindowPos, ShowWindow, SystemParametersInfoW,
+        ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_SHARED, SM_CXICON, SM_CXSMICON, SM_CYICON,
+        SM_CYSMICON, SPI_GETWORKAREA, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNORMAL,
+        WINDOWPLACEMENT, WM_SETICON,
     };
 
+    use crate::layout::{PINNED_WINDOW_HEIGHT, PINNED_WINDOW_WIDTH};
+
     use super::{
-        capture_viewport_bounds, default_unpinned_bounds, pin_viewport_commands,
-        set_window_pinned_with, unpin_viewport_commands, SavedWindowBounds, WindowPlatform,
+        capture_viewport_bounds, clamp_inner_size, clamp_window_rect, default_unpinned_bounds,
+        enforce_min_window_commands, pin_viewport_commands, sanitize_scale, set_window_pinned_with,
+        unpin_viewport_commands, windows_min_inner_size, SavedWindowBounds, WindowPlatform,
         WorkArea,
     };
 
@@ -239,6 +320,9 @@ mod windows_impl {
     pub struct WindowsPlatform {
         hwnd: isize,
         saved_window: Option<SavedWindowsState>,
+        last_min_size_scale: Option<f32>,
+        last_min_size: egui::Vec2,
+        last_enforced_inner_size: Option<egui::Vec2>,
     }
 
     impl WindowsPlatform {
@@ -247,6 +331,9 @@ mod windows_impl {
             Self {
                 hwnd,
                 saved_window: None,
+                last_min_size_scale: None,
+                last_min_size: egui::vec2(PINNED_WINDOW_WIDTH, PINNED_WINDOW_HEIGHT),
+                last_enforced_inner_size: None,
             }
         }
     }
@@ -365,7 +452,10 @@ mod windows_impl {
         fn set_pinned_on_startup(&mut self, ctx: &egui::Context) -> Result<(), String> {
             apply_win32_topmost(self.hwnd, true)?;
             let work_area = query_primary_work_area();
-            let scale = ctx.pixels_per_point();
+            let scale = sanitize_scale(ctx.pixels_per_point());
+            self.last_min_size = windows_min_inner_size(work_area, scale);
+            self.last_min_size_scale = Some(scale);
+            self.last_enforced_inner_size = None;
             self.saved_window = Some(SavedWindowsState {
                 placement: None,
                 viewport: default_unpinned_bounds(work_area, scale),
@@ -378,9 +468,21 @@ mod windows_impl {
 
         fn set_pinned(&mut self, ctx: &egui::Context, pinned: bool) -> Result<(), String> {
             apply_win32_topmost(self.hwnd, pinned)?;
+            let work_area = query_primary_work_area();
+            let scale = sanitize_scale(ctx.pixels_per_point());
+            let min_size = windows_min_inner_size(work_area, scale);
+            self.last_min_size = min_size;
+            self.last_min_size_scale = Some(scale);
+            self.last_enforced_inner_size = None;
             if pinned {
                 if self.saved_window.is_none() {
                     let mut viewport = capture_viewport_bounds(ctx);
+                    let is_iconic = unsafe { IsIconic(self.hwnd as HWND) != 0 };
+                    if is_iconic {
+                        viewport.inner_size = default_unpinned_bounds(work_area, scale).inner_size;
+                    } else if let Some(size) = viewport.inner_size {
+                        viewport.inner_size = Some(clamp_inner_size(size, min_size));
+                    }
                     let is_zoomed = unsafe { IsZoomed(self.hwnd as HWND) != 0 };
                     viewport.maximized = viewport.maximized || is_zoomed;
                     let mut wp = WINDOWPLACEMENT {
@@ -412,8 +514,7 @@ mod windows_impl {
                         ShowWindow(self.hwnd as HWND, SW_RESTORE);
                     }
                 }
-                let work_area = query_primary_work_area();
-                for cmd in pin_viewport_commands(work_area, ctx.pixels_per_point(), was_maximized) {
+                for cmd in pin_viewport_commands(work_area, scale, was_maximized) {
                     ctx.send_viewport_cmd(cmd);
                 }
             } else {
@@ -425,6 +526,20 @@ mod windows_impl {
                     viewport,
                 }) = saved
                 {
+                    let min_w_px = (min_size.x * scale).ceil() as i32;
+                    let min_h_px = (min_size.y * scale).ceil() as i32;
+                    let (l, t, r, b) = clamp_window_rect(
+                        wp.rcNormalPosition.left,
+                        wp.rcNormalPosition.top,
+                        wp.rcNormalPosition.right,
+                        wp.rcNormalPosition.bottom,
+                        min_w_px,
+                        min_h_px,
+                    );
+                    wp.rcNormalPosition.left = l;
+                    wp.rcNormalPosition.top = t;
+                    wp.rcNormalPosition.right = r;
+                    wp.rcNormalPosition.bottom = b;
                     wp.showCmd = if viewport.maximized {
                         SW_SHOWMAXIMIZED as u32
                     } else {
@@ -434,11 +549,73 @@ mod windows_impl {
                         restored_native = true;
                     }
                 }
-                for cmd in unpin_viewport_commands(saved_viewport, restored_native) {
+                for cmd in unpin_viewport_commands(saved_viewport, restored_native, min_size) {
                     ctx.send_viewport_cmd(cmd);
                 }
             }
             Ok(())
+        }
+
+        fn enforce_min_window_size(&mut self, ctx: &egui::Context) {
+            if self.hwnd == 0 {
+                return;
+            }
+            let hwnd = self.hwnd as HWND;
+            let visible = unsafe { IsWindowVisible(hwnd) != 0 };
+            let iconic = unsafe { IsIconic(hwnd) != 0 };
+            if !visible || iconic {
+                return;
+            }
+            let (inner_size, minimized, maximized) = ctx.input(|i| {
+                let vp = i.viewport();
+                (
+                    vp.inner_rect.map(|r| r.size()),
+                    vp.minimized.unwrap_or(false),
+                    vp.maximized.unwrap_or(false),
+                )
+            });
+            let is_zoomed = unsafe { IsZoomed(hwnd) != 0 };
+            let maximized = maximized || is_zoomed;
+            if minimized || maximized {
+                return;
+            }
+            let scale = sanitize_scale(ctx.pixels_per_point());
+            let min_size_needs_sync = self.last_min_size_scale != Some(scale);
+            if min_size_needs_sync {
+                self.last_min_size = windows_min_inner_size(query_primary_work_area(), scale);
+            }
+            let min_size = self.last_min_size;
+            if inner_size.is_some_and(|cur| {
+                cur.x.is_finite()
+                    && cur.y.is_finite()
+                    && cur.x + 2.0 >= min_size.x
+                    && cur.y + 2.0 >= min_size.y
+            }) {
+                self.last_enforced_inner_size = None;
+            }
+            let cmds = enforce_min_window_commands(
+                inner_size,
+                min_size,
+                minimized,
+                maximized,
+                min_size_needs_sync,
+            );
+            for cmd in cmds {
+                match cmd {
+                    egui::ViewportCommand::MinInnerSize(_) => {
+                        self.last_min_size_scale = Some(scale);
+                        ctx.send_viewport_cmd(cmd);
+                    }
+                    egui::ViewportCommand::InnerSize(_) => {
+                        if self.last_enforced_inner_size == inner_size && inner_size.is_some() {
+                            continue;
+                        }
+                        self.last_enforced_inner_size = inner_size;
+                        ctx.send_viewport_cmd(cmd);
+                    }
+                    _ => ctx.send_viewport_cmd(cmd),
+                }
+            }
         }
 
         fn supports_startup(&self) -> bool {
@@ -637,34 +814,43 @@ mod tests {
         });
 
         let normal_cmds = pin_viewport_commands(area, 1.0, false);
-        assert_eq!(normal_cmds.len(), 3);
+        assert_eq!(normal_cmds.len(), 4);
         assert!(matches!(
             normal_cmds[0],
             egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop)
         ));
         assert!(matches!(
             normal_cmds[1],
-            egui::ViewportCommand::InnerSize(s) if s == egui::vec2(PINNED_WINDOW_WIDTH, PINNED_WINDOW_HEIGHT)
+            egui::ViewportCommand::MinInnerSize(s) if s == egui::vec2(PINNED_WINDOW_WIDTH, PINNED_WINDOW_HEIGHT)
         ));
         assert!(matches!(
             normal_cmds[2],
+            egui::ViewportCommand::InnerSize(s) if s == egui::vec2(PINNED_WINDOW_WIDTH, PINNED_WINDOW_HEIGHT)
+        ));
+        assert!(matches!(
+            normal_cmds[3],
             egui::ViewportCommand::OuterPosition(p) if p == egui::pos2(0.0, 0.0)
         ));
 
         let max_cmds = pin_viewport_commands(area, 1.0, true);
-        assert_eq!(max_cmds.len(), 4);
+        assert_eq!(max_cmds.len(), 5);
         assert!(matches!(max_cmds[0], egui::ViewportCommand::Maximized(false)));
         assert!(matches!(
             max_cmds[1],
             egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop)
         ));
+        assert!(matches!(
+            max_cmds[2],
+            egui::ViewportCommand::MinInnerSize(s) if s == egui::vec2(PINNED_WINDOW_WIDTH, PINNED_WINDOW_HEIGHT)
+        ));
 
+        let min_size = windows_min_inner_size(area, 1.0);
         let saved = SavedWindowBounds {
             outer_pos: Some(egui::pos2(200.0, 150.0)),
             inner_size: Some(egui::vec2(760.0, 600.0)),
             maximized: true,
         };
-        let native_restore = unpin_viewport_commands(Some(saved), true);
+        let native_restore = unpin_viewport_commands(Some(saved), true, min_size);
         assert_eq!(native_restore.len(), 2);
         assert!(matches!(
             native_restore[0],
@@ -675,7 +861,7 @@ mod tests {
             egui::ViewportCommand::Maximized(true)
         ));
 
-        let fallback_restore = unpin_viewport_commands(Some(saved), false);
+        let fallback_restore = unpin_viewport_commands(Some(saved), false, min_size);
         assert_eq!(fallback_restore.len(), 4);
         assert!(matches!(
             fallback_restore[0],
@@ -692,6 +878,18 @@ mod tests {
         assert!(matches!(
             fallback_restore[3],
             egui::ViewportCommand::Maximized(true)
+        ));
+
+        let tiny_saved = SavedWindowBounds {
+            outer_pos: Some(egui::pos2(100.0, 100.0)),
+            inner_size: Some(egui::vec2(120.0, 40.0)),
+            maximized: false,
+        };
+        let clamped_restore = unpin_viewport_commands(Some(tiny_saved), false, min_size);
+        assert_eq!(clamped_restore.len(), 3);
+        assert!(matches!(
+            clamped_restore[1],
+            egui::ViewportCommand::InnerSize(s) if s == min_size
         ));
     }
 
@@ -713,7 +911,11 @@ mod tests {
             }
         );
 
-        let restore_cmds = unpin_viewport_commands(Some(bounds), false);
+        let restore_cmds = unpin_viewport_commands(
+            Some(bounds),
+            false,
+            windows_min_inner_size(normal_area, 1.0),
+        );
         assert_eq!(restore_cmds.len(), 3);
         assert!(matches!(
             restore_cmds[0],
@@ -761,5 +963,102 @@ mod tests {
         let tiny_bounds = default_unpinned_bounds(tiny_area, 1.0);
         assert_eq!(tiny_bounds.inner_size, Some(egui::vec2(476.0, 360.0)));
         assert_eq!(tiny_bounds.outer_pos, Some(egui::pos2(12.0, 30.0)));
+    }
+
+    #[test]
+    fn test_windows_min_size_and_clamping_helpers() {
+        let normal_area = Some(WorkArea {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        });
+        let min_size = windows_min_inner_size(normal_area, 1.0);
+        assert_eq!(min_size, egui::vec2(PINNED_WINDOW_WIDTH, PINNED_WINDOW_HEIGHT));
+
+        assert_eq!(clamp_inner_size(egui::vec2(100.0, 40.0), min_size), min_size);
+        assert_eq!(
+            clamp_inner_size(egui::vec2(500.0, 200.0), min_size),
+            egui::vec2(500.0, PINNED_WINDOW_HEIGHT)
+        );
+        assert_eq!(
+            clamp_inner_size(egui::vec2(f32::NAN, f32::INFINITY), min_size),
+            min_size
+        );
+
+        assert_eq!(
+            clamp_window_rect(100, 100, 220, 140, 380, 360),
+            (100, 100, 480, 460)
+        );
+        assert_eq!(
+            clamp_window_rect(100, 100, 900, 700, 380, 360),
+            (100, 100, 900, 700)
+        );
+
+        // Minimized or maximized windows should not receive size/min-size commands
+        assert!(enforce_min_window_commands(
+            Some(egui::vec2(120.0, 40.0)),
+            min_size,
+            true,
+            false,
+            true,
+        )
+        .is_empty());
+        assert!(enforce_min_window_commands(
+            Some(egui::vec2(120.0, 40.0)),
+            min_size,
+            false,
+            true,
+            true,
+        )
+        .is_empty());
+
+        // Healthy normal window with synced min_size needs no commands
+        assert!(enforce_min_window_commands(
+            Some(egui::vec2(PINNED_WINDOW_WIDTH - 1.0, PINNED_WINDOW_HEIGHT - 1.0)),
+            min_size,
+            false,
+            false,
+            false,
+        )
+        .is_empty());
+
+        // Scale/min-size sync needed on healthy window emits only MinInnerSize
+        let sync_only = enforce_min_window_commands(
+            Some(egui::vec2(500.0, 400.0)),
+            min_size,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(sync_only.len(), 1);
+        assert!(matches!(sync_only[0], egui::ViewportCommand::MinInnerSize(s) if s == min_size));
+
+        // Tiny window recovers with MinInnerSize + clamped InnerSize (width preserved if >= min)
+        let recover = enforce_min_window_commands(
+            Some(egui::vec2(450.0, 50.0)),
+            min_size,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(recover.len(), 2);
+        assert!(matches!(recover[0], egui::ViewportCommand::MinInnerSize(s) if s == min_size));
+        assert!(matches!(
+            recover[1],
+            egui::ViewportCommand::InnerSize(s) if s == egui::vec2(450.0, PINNED_WINDOW_HEIGHT)
+        ));
+
+        // Non-finite current size falls back to min_size
+        let non_finite = enforce_min_window_commands(
+            Some(egui::vec2(f32::NAN, 100.0)),
+            min_size,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(non_finite.len(), 2);
+        assert!(matches!(non_finite[0], egui::ViewportCommand::MinInnerSize(s) if s == min_size));
+        assert!(matches!(non_finite[1], egui::ViewportCommand::InnerSize(s) if s == min_size));
     }
 }

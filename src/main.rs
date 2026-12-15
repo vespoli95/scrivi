@@ -15,6 +15,7 @@ fn main() -> eframe::Result {
     #[cfg(windows)]
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([layout::PINNED_WINDOW_WIDTH, layout::PINNED_WINDOW_HEIGHT])
+        .with_min_inner_size([layout::PINNED_WINDOW_WIDTH, layout::PINNED_WINDOW_HEIGHT])
         .with_position([0.0, 0.0])
         .with_always_on_top();
     #[cfg(not(windows))]

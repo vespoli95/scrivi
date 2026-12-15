@@ -66,7 +66,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -96,6 +95,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -155,7 +155,8 @@ fun MainScreen(
     var deleteTodoTarget by remember { mutableStateOf<Pair<Todo, Int>?>(null) }
     var actionSheetTodoId by remember { mutableStateOf<Long?>(null) }
 
-    Scaffold(
+    ScriviTheme(themeName) {
+        Scaffold(
         containerColor = palette.background,
         topBar = {
             Row(
@@ -292,68 +293,97 @@ fun MainScreen(
         }
     }
 
-    // Add Category dialog (opened from bottom "+ Category" pill)
+    // Add Category dialog (in-window themed dialog)
     if (showAddCategoryDialog) {
-        AlertDialog(
-            onDismissRequest = { showAddCategoryDialog = false },
-            containerColor = palette.overlay,
-            titleContentColor = palette.foreground,
-            title = { Text("New category", fontWeight = FontWeight.SemiBold) },
-            text = {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Surface(
-                        onClick = { emojiPickerTarget = EmojiTarget.NewCategory(newCategoryIcon) },
-                        shape = RoundedCornerShape(6.dp),
-                        color = palette.button,
-                        border = BorderStroke(1.dp, palette.border),
-                        modifier = Modifier.size(44.dp),
+        BackHandler { showAddCategoryDialog = false }
+        val submitNewCategory = {
+            if (newCategoryName.trim().isNotEmpty()) {
+                pendingJumpToLast = true
+                onAddCategory(newCategoryName, newCategoryIcon)
+                newCategoryName = ""
+                newCategoryIcon = ""
+                showAddCategoryDialog = false
+            }
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.50f))
+                .clickable(onClick = { showAddCategoryDialog = false })
+                .imePadding()
+                .padding(24.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = palette.overlay,
+                border = BorderStroke(1.dp, palette.border),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(enabled = false) {},
+            ) {
+                Column(modifier = Modifier.padding(20.dp)) {
+                    Text(
+                        text = "New category",
+                        color = palette.foreground,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Text(
-                                text = newCategoryIcon.ifEmpty { "+" },
-                                color = palette.foreground,
-                                fontSize = if (newCategoryIcon.isEmpty()) 20.sp else 22.sp,
-                            )
+                        Surface(
+                            onClick = { emojiPickerTarget = EmojiTarget.NewCategory(newCategoryIcon) },
+                            shape = RoundedCornerShape(6.dp),
+                            color = palette.button,
+                            border = BorderStroke(1.dp, palette.border),
+                            modifier = Modifier.size(44.dp),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = newCategoryIcon.ifEmpty { "+" },
+                                    color = palette.foreground,
+                                    fontSize = if (newCategoryIcon.isEmpty()) 20.sp else 22.sp,
+                                )
+                            }
+                        }
+                        CompactInputBox(
+                            value = newCategoryName,
+                            onValueChange = { newCategoryName = it },
+                            placeholder = "Life, Money, Work...",
+                            palette = palette,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 44.dp),
+                            fieldTag = "new_category_input",
+                            onSubmit = submitNewCategory,
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(16.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        TextButton(onClick = { showAddCategoryDialog = false }) {
+                            Text("Cancel", color = palette.muted)
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Button(
+                            onClick = submitNewCategory,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = palette.primary,
+                                contentColor = palette.onPrimary,
+                            ),
+                        ) {
+                            Text("Add")
                         }
                     }
-                    OutlinedTextField(
-                        value = newCategoryName,
-                        onValueChange = { newCategoryName = it },
-                        placeholder = { Text("Life, Money, Work...") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f),
-                    )
                 }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        if (newCategoryName.trim().isNotEmpty()) {
-                            pendingJumpToLast = true
-                            onAddCategory(newCategoryName, newCategoryIcon)
-                            newCategoryName = ""
-                            newCategoryIcon = ""
-                            showAddCategoryDialog = false
-                        }
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = palette.primary,
-                        contentColor = palette.onPrimary,
-                    ),
-                ) {
-                    Text("Add")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showAddCategoryDialog = false }) {
-                    Text("Cancel", color = palette.muted)
-                }
-            },
-        )
+            }
+        }
     }
 
     // Thumb-reachable Bottom Sheet for Todo Actions (in-window overlay so BackHandler & screenshots work cleanly)
@@ -801,6 +831,9 @@ fun MainScreen(
                             onValueChange = { draft = it },
                             textStyle = TextStyle(color = palette.foreground, fontSize = 15.sp),
                             cursorBrush = SolidColor(palette.primary),
+                            keyboardOptions = KeyboardOptions(
+                                capitalization = KeyboardCapitalization.Sentences,
+                            ),
                             minLines = 3,
                             maxLines = 6,
                             modifier = Modifier.fillMaxWidth(),
@@ -865,6 +898,7 @@ fun MainScreen(
                 }
             },
         )
+    }
     }
 }
 
@@ -939,7 +973,10 @@ private fun CompactInputBox(
             singleLine = true,
             textStyle = TextStyle(color = palette.foreground, fontSize = 15.sp),
             cursorBrush = SolidColor(palette.primary),
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+            keyboardOptions = KeyboardOptions(
+                capitalization = KeyboardCapitalization.Sentences,
+                imeAction = ImeAction.Done,
+            ),
             keyboardActions = KeyboardActions(onDone = { onSubmit() }),
             modifier = Modifier
                 .fillMaxWidth()
@@ -1222,6 +1259,7 @@ private fun CategoryPageCard(
                     DropdownMenu(
                         expanded = menuExpanded,
                         onDismissRequest = { menuExpanded = false },
+                        containerColor = palette.overlay,
                     ) {
                         DropdownMenuItem(
                             text = { Text("Move left") },

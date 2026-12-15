@@ -976,6 +976,8 @@ impl ScriviApp {
                     Err(err) => self.push_error(err),
                 }
             }
+        } else {
+            self.platform.enforce_min_window_size(ctx);
         }
 
         self.poll_updates(ctx);

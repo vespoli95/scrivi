@@ -1,5 +1,15 @@
 package com.scrivi.app.ui
 
+import androidx.compose.foundation.text.selection.LocalTextSelectionColors
+import androidx.compose.foundation.text.selection.TextSelectionColors
+import androidx.compose.material3.ColorScheme
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.TextFieldColors
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.Color
 
@@ -141,4 +151,88 @@ private val PRIORITY_HIGHLIGHT_DARK = PriorityHighlightColors(
 
 fun priorityHighlightColors(appTheme: String): PriorityHighlightColors {
     return if (scriviPalette(appTheme).light) PRIORITY_HIGHLIGHT_LIGHT else PRIORITY_HIGHLIGHT_DARK
+}
+
+fun scriviColorScheme(palette: ScriviPalette): ColorScheme = if (palette.light) {
+    lightColorScheme(
+        primary = palette.primary,
+        onPrimary = palette.onPrimary,
+        secondary = palette.primary,
+        onSecondary = palette.onPrimary,
+        background = palette.background,
+        onBackground = palette.foreground,
+        surface = palette.surface,
+        onSurface = palette.foreground,
+        surfaceVariant = palette.input,
+        onSurfaceVariant = palette.muted,
+        surfaceContainerLowest = palette.background,
+        surfaceContainerLow = palette.surface,
+        surfaceContainer = palette.overlay,
+        surfaceContainerHigh = palette.overlay,
+        surfaceContainerHighest = palette.button,
+        outline = palette.border,
+        outlineVariant = palette.border,
+    )
+} else {
+    darkColorScheme(
+        primary = palette.primary,
+        onPrimary = palette.onPrimary,
+        secondary = palette.primary,
+        onSecondary = palette.onPrimary,
+        background = palette.background,
+        onBackground = palette.foreground,
+        surface = palette.surface,
+        onSurface = palette.foreground,
+        surfaceVariant = palette.input,
+        onSurfaceVariant = palette.muted,
+        surfaceContainerLowest = palette.background,
+        surfaceContainerLow = palette.surface,
+        surfaceContainer = palette.overlay,
+        surfaceContainerHigh = palette.overlay,
+        surfaceContainerHighest = palette.button,
+        outline = palette.border,
+        outlineVariant = palette.border,
+    )
+}
+
+@Composable
+fun ScriviTheme(
+    themeName: String,
+    content: @Composable () -> Unit,
+) {
+    val palette = scriviPalette(themeName)
+    val selectionColors = TextSelectionColors(
+        handleColor = palette.primary,
+        backgroundColor = palette.primary.copy(alpha = 0.35f),
+    )
+    MaterialTheme(colorScheme = scriviColorScheme(palette)) {
+        CompositionLocalProvider(LocalTextSelectionColors provides selectionColors) {
+            content()
+        }
+    }
+}
+
+@Composable
+fun scriviOutlinedTextFieldColors(palette: ScriviPalette): TextFieldColors {
+    val selectionColors = TextSelectionColors(
+        handleColor = palette.primary,
+        backgroundColor = palette.primary.copy(alpha = 0.35f),
+    )
+    return OutlinedTextFieldDefaults.colors(
+        focusedTextColor = palette.foreground,
+        unfocusedTextColor = palette.foreground,
+        disabledTextColor = palette.muted,
+        cursorColor = palette.primary,
+        focusedContainerColor = palette.input,
+        unfocusedContainerColor = palette.input,
+        disabledContainerColor = palette.input,
+        focusedBorderColor = palette.primary,
+        unfocusedBorderColor = palette.border,
+        disabledBorderColor = palette.border,
+        focusedPlaceholderColor = palette.muted,
+        unfocusedPlaceholderColor = palette.muted,
+        focusedLabelColor = palette.primary,
+        unfocusedLabelColor = palette.muted,
+        selectionColors = selectionColors,
+    )
 }

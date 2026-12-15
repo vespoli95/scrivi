@@ -3,6 +3,7 @@ package com.scrivi.app
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import androidx.activity.ComponentActivity
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.captureToImage
@@ -14,10 +15,16 @@ import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.dp
+import com.scrivi.app.data.APP_THEMES
 import com.scrivi.app.data.Category
 import com.scrivi.app.data.Todo
 import com.scrivi.app.sync.SyncState
 import com.scrivi.app.ui.MainScreen
+import com.scrivi.app.ui.scriviColorScheme
+import com.scrivi.app.ui.scriviPalette
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.pow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -237,5 +244,72 @@ class MainScreenUiTest {
 
         composeRule.onNodeWithText("Pay electricity bill").assertIsDisplayed()
         saveScreenshot("main_screen_light.png")
+    }
+
+    private fun relativeLuminance(color: Color): Double {
+        fun channel(v: Float): Double {
+            val d = v.toDouble()
+            return if (d <= 0.04045) d / 12.92 else ((d + 0.055) / 1.055).pow(2.4)
+        }
+        return 0.2126 * channel(color.red) + 0.7152 * channel(color.green) + 0.0722 * channel(color.blue)
+    }
+
+    private fun contrastRatio(a: Color, b: Color): Double {
+        val la = relativeLuminance(a)
+        val lb = relativeLuminance(b)
+        return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+    }
+
+    @Test
+    fun colorSchemes_meetWcagTextContrast() {
+        for (theme in APP_THEMES) {
+            val scheme = scriviColorScheme(scriviPalette(theme))
+            for ((fg, bg, label) in listOf(
+                Triple(scheme.onSurface, scheme.surface, "onSurface/surface"),
+                Triple(scheme.onSurface, scheme.surfaceVariant, "onSurface/surfaceVariant"),
+                Triple(scheme.onSurface, scheme.surfaceContainer, "onSurface/surfaceContainer"),
+                Triple(scheme.onBackground, scheme.background, "onBackground/background"),
+                Triple(scheme.onPrimary, scheme.primary, "onPrimary/primary"),
+            )) {
+                val ratio = contrastRatio(fg, bg)
+                assertTrue(
+                    "$theme $label contrast $ratio is below 4.5",
+                    ratio >= 4.5
+                )
+            }
+        }
+    }
+
+    @Test
+    fun newCategoryDialog_acceptsInputAndSubmits() {
+        var addedCategory: Pair<String, String>? = null
+        composeRule.setContent {
+            MainScreen(
+                themeName = "Pastel",
+                categories = sampleCategories(),
+                todos = sampleTodos(),
+                syncState = SyncState.Disabled,
+                onRefreshSync = {},
+                onOpenSettings = {},
+                onAddCategory = { name, icon -> addedCategory = name to icon },
+                onSetCategoryIcon = { _, _ -> },
+                onSetCategoryColor = { _, _ -> },
+                onMoveCategory = { _, _ -> },
+                onDeleteCategory = {},
+                onAddTodo = { _, _ -> },
+                onToggleTodoDone = { _, _ -> },
+                onToggleTodoPriority = { _, _ -> },
+                onEditTodo = { _, _ -> },
+                onMoveTodo = { _, _, _, _ -> },
+                onDeleteTodo = {},
+            )
+        }
+
+        composeRule.onNodeWithTag("add_category_chip").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("new_category_input").assertIsDisplayed()
+        composeRule.onNodeWithTag("new_category_input").performTextInput("Errands")
+        composeRule.onNodeWithText("Add").performClick()
+        assertEquals("Errands" to "", addedCategory)
     }
 }

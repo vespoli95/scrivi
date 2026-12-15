@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.QrCodeScanner
@@ -32,7 +33,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -65,7 +68,8 @@ fun SettingsDialog(
     var gistDraft by remember { mutableStateOf("") }
     var confirmDisconnect by remember { mutableStateOf(false) }
 
-    AlertDialog(
+    ScriviTheme(themeName) {
+        AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = palette.overlay,
         titleContentColor = palette.foreground,
@@ -203,6 +207,12 @@ fun SettingsDialog(
                             value = pairingCodeDraft,
                             onValueChange = { pairingCodeDraft = it },
                             label = { Text("scrivi://pair?...") },
+                            textStyle = TextStyle(color = palette.foreground, fontSize = 15.sp),
+                            colors = scriviOutlinedTextFieldColors(palette),
+                            keyboardOptions = KeyboardOptions(
+                                capitalization = KeyboardCapitalization.None,
+                                autoCorrectEnabled = false,
+                            ),
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
@@ -223,6 +233,12 @@ fun SettingsDialog(
                             value = tokenDraft,
                             onValueChange = { tokenDraft = it },
                             label = { Text("GitHub token (gist scope)") },
+                            textStyle = TextStyle(color = palette.foreground, fontSize = 15.sp),
+                            colors = scriviOutlinedTextFieldColors(palette),
+                            keyboardOptions = KeyboardOptions(
+                                capitalization = KeyboardCapitalization.None,
+                                autoCorrectEnabled = false,
+                            ),
                             visualTransformation = PasswordVisualTransformation(),
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
@@ -231,6 +247,12 @@ fun SettingsDialog(
                             value = gistDraft,
                             onValueChange = { gistDraft = it },
                             label = { Text("Existing Gist ID (optional)") },
+                            textStyle = TextStyle(color = palette.foreground, fontSize = 15.sp),
+                            colors = scriviOutlinedTextFieldColors(palette),
+                            keyboardOptions = KeyboardOptions(
+                                capitalization = KeyboardCapitalization.None,
+                                autoCorrectEnabled = false,
+                            ),
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
@@ -297,6 +319,7 @@ fun SettingsDialog(
                 }
             },
         )
+    }
     }
 }
 
