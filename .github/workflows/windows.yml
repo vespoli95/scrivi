@@ -122,9 +122,9 @@ jobs:
           if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
             printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > release.keystore
             export SCRIVI_KEYSTORE_PATH="$PWD/release.keystore"
-            export SCRIVI_KEYSTORE_PASSWORD="$ANDROID_KEYSTORE_PASSWORD"
+            export SCRIVI_KEYSTORE_PASSWORD="${ANDROID_KEYSTORE_PASSWORD:-${ANDROID_KEY_PASSWORD:-}}"
             export SCRIVI_KEY_ALIAS="$ANDROID_KEY_ALIAS"
-            export SCRIVI_KEY_PASSWORD="$ANDROID_KEY_PASSWORD"
+            export SCRIVI_KEY_PASSWORD="${ANDROID_KEY_PASSWORD:-${ANDROID_KEYSTORE_PASSWORD:-}}"
           fi
           ./gradlew assembleRelease --no-daemon
           APK_SRC="app/build/outputs/apk/release/app-release.apk"

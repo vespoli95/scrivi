@@ -22,11 +22,14 @@ val rawVersion = System.getenv("SCRIVI_VERSION")?.takeIf { it.isNotBlank() } ?: 
 val (computedVersionCode, computedVersionName) = parseVersionTuple(rawVersion)
 val releaseRepository = System.getenv("SCRIVI_REPOSITORY")?.takeIf { it.isNotBlank() } ?: "vespoli95/scrivi"
 
-val keystorePath = System.getenv("SCRIVI_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
-val keystorePassword = System.getenv("SCRIVI_KEYSTORE_PASSWORD") ?: ""
-val keyAlias = System.getenv("SCRIVI_KEY_ALIAS") ?: ""
-val keyPassword = System.getenv("SCRIVI_KEY_PASSWORD") ?: ""
-val hasReleaseKeystore = keystorePath != null && File(keystorePath).exists()
+val releaseKeystorePath = System.getenv("SCRIVI_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+val releaseKeystorePassword = System.getenv("SCRIVI_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
+    ?: System.getenv("SCRIVI_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+    ?: ""
+val releaseKeyAlias = System.getenv("SCRIVI_KEY_ALIAS")?.takeIf { it.isNotBlank() } ?: ""
+val releaseKeyPassword = System.getenv("SCRIVI_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+    ?: releaseKeystorePassword
+val hasReleaseKeystore = releaseKeystorePath != null && File(releaseKeystorePath).exists()
 
 android {
     namespace = "com.scrivi.app"
@@ -46,10 +49,10 @@ android {
     signingConfigs {
         if (hasReleaseKeystore) {
             create("release") {
-                storeFile = File(keystorePath!!)
-                storePassword = keystorePassword
-                this.keyAlias = keyAlias
-                this.keyPassword = keyPassword
+                storeFile = File(releaseKeystorePath!!)
+                storePassword = releaseKeystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
             }
         }
     }
