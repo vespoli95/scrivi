@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PagerState
@@ -51,6 +52,7 @@ import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Flag
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Settings
@@ -79,6 +81,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -103,8 +106,13 @@ import androidx.compose.ui.unit.sp
 import com.scrivi.app.data.CATEGORY_COLORS
 import com.scrivi.app.data.CATEGORY_EMOJIS
 import com.scrivi.app.data.Category
+import com.scrivi.app.data.SyncCompletedItem
 import com.scrivi.app.data.Todo
 import com.scrivi.app.sync.SyncState
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.FormatStyle
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -127,6 +135,9 @@ fun MainScreen(
     onEditTodo: (Long, String) -> Unit,
     onMoveTodo: (Long, Long, Long?, Int) -> Unit,
     onDeleteTodo: (Long) -> Unit,
+    completedItems: List<SyncCompletedItem> = emptyList(),
+    onDeleteCompleted: () -> Unit = {},
+    onDeleteArchivedItem: (String) -> Unit = {},
 ) {
     val palette = scriviPalette(themeName)
     val scope = rememberCoroutineScope()
@@ -155,6 +166,21 @@ fun MainScreen(
     var deleteTodoTarget by remember { mutableStateOf<Pair<Todo, Int>?>(null) }
     var actionSheetTodoId by remember { mutableStateOf<Long?>(null) }
 
+    var showCompleted by rememberSaveable { mutableStateOf(false) }
+    if (showCompleted) {
+        ScriviTheme(themeName) {
+            CompletedScreen(
+                categories = categories,
+                todos = todos,
+                completedItems = completedItems,
+                palette = palette,
+                onBack = { showCompleted = false },
+                onDeleteArchivedItem = onDeleteArchivedItem,
+            )
+        }
+        return
+    }
+
     ScriviTheme(themeName) {
         Scaffold(
         containerColor = palette.background,
@@ -176,6 +202,12 @@ fun MainScreen(
                     fontStyle = FontStyle.Italic,
                     modifier = Modifier.weight(1f),
                 )
+                IconButton(onClick = { showCompleted = true }) {
+                    Icon(Icons.Default.History, contentDescription = "Completed items")
+                }
+                IconButton(onClick = onDeleteCompleted, enabled = todos.any { it.done }) {
+                    Icon(Icons.Default.Delete, contentDescription = "Delete completed")
+                }
                 IconButton(onClick = onRefreshSync) {
                     val (icon, tint, desc) = when (syncState) {
                         SyncState.Disabled -> Triple(Icons.Default.CloudOff, palette.muted, "Sync disabled")
@@ -905,6 +937,91 @@ fun MainScreen(
 private sealed class EmojiTarget {
     data class NewCategory(val selected: String) : EmojiTarget()
     data class Existing(val category: Category) : EmojiTarget()
+}
+
+@Composable
+private fun CompletedScreen(
+    categories: List<Category>,
+    todos: List<Todo>,
+    completedItems: List<SyncCompletedItem>,
+    palette: ScriviPalette,
+    onBack: () -> Unit,
+    onDeleteArchivedItem: (String) -> Unit,
+) {
+    BackHandler(onBack = onBack)
+    val days = remember(categories, todos, completedItems) {
+        val categoriesById = categories.associateBy { it.id }
+        val checked = todos.filter { it.done }.map { todo ->
+            val category = categoriesById[todo.categoryId]
+            SyncCompletedItem(
+                syncId = todo.syncId,
+                title = todo.title,
+                categoryName = category?.name.orEmpty(),
+                categoryIcon = category?.icon.orEmpty(),
+                completedAt = todo.completedAt ?: todo.updatedAt,
+                updatedAt = todo.updatedAt,
+            ) to false
+        }
+        val zone = ZoneId.systemDefault()
+        (completedItems.map { it to true } + checked)
+            .sortedByDescending { (item, _) -> item.completedAt }
+            .groupBy { (item, _) -> Instant.ofEpochMilli(item.completedAt).atZone(zone).toLocalDate() }
+    }
+    val dateFormatter = remember { DateTimeFormatter.ofLocalizedDate(FormatStyle.LONG) }
+    Scaffold(
+        containerColor = palette.background,
+        topBar = {
+            Row(
+                modifier = Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(onClick = onBack) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                }
+                Text("Completed items", color = palette.foreground, fontSize = 22.sp)
+            }
+        },
+    ) { padding ->
+        if (days.isEmpty()) {
+            Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
+                Text("No completed items yet", color = palette.muted)
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize().padding(padding),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+            ) {
+                for ((date, entries) in days) {
+                    item {
+                        Text(
+                            date.format(dateFormatter),
+                            modifier = Modifier.padding(top = 12.dp, bottom = 6.dp),
+                            color = palette.foreground,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                    items(entries, key = { (entry, archived) -> "$archived:${entry.syncId}" }) { (entry, archived) ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(entry.title, color = palette.foreground)
+                                val category = listOf(entry.categoryIcon, entry.categoryName)
+                                    .filter { it.isNotEmpty() }.joinToString(" ")
+                                if (category.isNotEmpty()) Text(category, color = palette.muted, fontSize = 12.sp)
+                            }
+                            if (archived) {
+                                IconButton(onClick = { onDeleteArchivedItem(entry.syncId) }) {
+                                    Icon(Icons.Default.Delete, contentDescription = "Delete ${entry.title} from history")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable

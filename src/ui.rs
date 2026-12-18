@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
@@ -15,10 +15,13 @@ use crate::layout::{
     SUBTODO_INDENT,
 };
 use crate::options::WindowPlatform;
-use crate::store::{MemoryDb, Todo, CATEGORY_EMOJIS};
+use crate::store::{
+    civil_from_days, format_date_long, format_date_short, CompletedItem, MemoryDb, Todo,
+    CATEGORY_EMOJIS,
+};
 use crate::sync::{
-    format_pairing_uri, SyncCommand, SyncController, SyncEvent, SyncStatus,
-    DEFAULT_GITHUB_API_BASE,
+    format_pairing_uri, merge_snapshots, now_utc_ms, SyncCommand, SyncController, SyncEvent,
+    SyncStatus, DEFAULT_GITHUB_API_BASE,
 };
 use crate::theme::{
     apply_egui_theme, category_color, palette, priority_highlight_colors, APP_THEMES,
@@ -84,6 +87,13 @@ pub struct CategoryPanelRects {
 pub struct UiSnapshot {
     pub pin_rect: Option<Rect>,
     pub settings_rect: Option<Rect>,
+    pub delete_completed_rect: Option<Rect>,
+    pub delete_completed_enabled: bool,
+    pub completed_page_rect: Option<Rect>,
+    pub completed_back_rect: Option<Rect>,
+    pub completed_date_headers: Vec<String>,
+    pub completed_item_titles: Vec<String>,
+    pub completed_item_delete_rects: Vec<(i64, Rect)>,
     pub new_cat_emoji_rect: Option<Rect>,
     pub new_cat_input_rect: Option<Rect>,
     pub new_cat_add_rect: Option<Rect>,
@@ -114,6 +124,13 @@ impl Default for UiSnapshot {
         Self {
             pin_rect: None,
             settings_rect: None,
+            delete_completed_rect: None,
+            delete_completed_enabled: false,
+            completed_page_rect: None,
+            completed_back_rect: None,
+            completed_date_headers: Vec::new(),
+            completed_item_titles: Vec::new(),
+            completed_item_delete_rects: Vec::new(),
             new_cat_emoji_rect: None,
             new_cat_input_rect: None,
             new_cat_add_rect: None,
@@ -139,6 +156,12 @@ impl Default for UiSnapshot {
             modal_qr_rect: None,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActivePage {
+    Board,
+    Completed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,6 +258,7 @@ pub struct ScriviApp {
     platform: Box<dyn WindowPlatform>,
     pinned: bool,
     pending_startup_pin: bool,
+    active_page: ActivePage,
     new_category_name: String,
     new_category_icon: String,
     focus_new_category: bool,
@@ -290,6 +314,7 @@ impl ScriviApp {
             platform,
             pinned: false,
             pending_startup_pin,
+            active_page: ActivePage::Board,
             new_category_name: String::new(),
             new_category_icon: String::new(),
             focus_new_category: false,
@@ -351,6 +376,7 @@ impl ScriviApp {
             platform,
             pinned: false,
             pending_startup_pin: false,
+            active_page: ActivePage::Board,
             new_category_name: String::new(),
             new_category_icon: String::new(),
             focus_new_category: false,
@@ -598,11 +624,13 @@ impl ScriviApp {
                         match db.set_sync_config(Some(&config), etag.as_deref()) {
                             Ok(()) => {
                                 saved = true;
-                                if let Err(err) = db.apply_sync_snapshot(&merged) {
+                                let latest = merge_snapshots(&db.export_sync_snapshot(), &merged);
+                                if let Err(err) = db.apply_sync_snapshot(&latest) {
                                     errs.push(err.to_string());
                                 }
                                 self.last_synced_revision = db.local_revision();
-                                self.pending_sync_push_at = None;
+                                self.pending_sync_push_at = (latest != merged)
+                                    .then(|| Instant::now() + Duration::from_secs(2));
                             }
                             Err(err) => errs.push(err.to_string()),
                         }
@@ -627,14 +655,16 @@ impl ScriviApp {
                 SyncEvent::Merged { snapshot, etag } => {
                     let mut errs = Vec::new();
                     if let Some(db) = self.db.as_mut() {
-                        if let Err(err) = db.apply_sync_snapshot(&snapshot) {
+                        let latest = merge_snapshots(&db.export_sync_snapshot(), &snapshot);
+                        if let Err(err) = db.apply_sync_snapshot(&latest) {
                             errs.push(err.to_string());
                         }
                         if let Err(err) = db.set_sync_etag(etag.as_deref()) {
                             errs.push(err.to_string());
                         }
                         self.last_synced_revision = db.local_revision();
-                        self.pending_sync_push_at = None;
+                        self.pending_sync_push_at =
+                            (latest != snapshot).then(|| Instant::now() + Duration::from_secs(2));
                     }
                     for err in errs {
                         self.push_error(err);
@@ -1013,9 +1043,21 @@ impl ScriviApp {
             .show(ctx, |ui| {
                 let panel_inner_rect = ui.max_rect();
                 ui.add_enabled_ui(!has_modal, |ui| {
-                    self.render_header(ui, &theme_name);
-                    ui.add_space(header_gap);
-                    self.render_category_grid(ui, panel_inner_rect, &theme_name);
+                    if self.pinned {
+                        self.active_page = ActivePage::Board;
+                    }
+                    match self.active_page {
+                        ActivePage::Board => {
+                            self.render_header(ui, &theme_name);
+                            ui.add_space(header_gap);
+                            self.render_category_grid(ui, panel_inner_rect, &theme_name);
+                        }
+                        ActivePage::Completed => {
+                            self.render_completed_header(ui, &theme_name);
+                            ui.add_space(header_gap);
+                            self.render_completed_page(ui, panel_inner_rect, &theme_name);
+                        }
+                    }
                 });
             });
 
@@ -1078,8 +1120,11 @@ impl ScriviApp {
             return;
         }
 
+        let completed_count = self.db.as_ref().map_or(0, MemoryDb::completed_todo_count);
+        let wide_header = ui.available_width() >= 540.0;
+
         ui.vertical(|ui| {
-            // Top bar: title + Pin/Settings
+            // Top bar: title + actions + Pin/Settings
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("scrivi")
@@ -1105,8 +1150,22 @@ impl ScriviApp {
                         ui.add_space(6.0);
                         self.render_pin_button(ui, theme_name);
                     }
+
+                    if wide_header {
+                        ui.add_space(6.0);
+                        self.render_completed_actions(ui, completed_count, theme_name);
+                    }
                 });
             });
+
+            if !wide_header {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        self.render_completed_actions(ui, completed_count, theme_name);
+                    });
+                });
+            }
 
             ui.add_space(6.0);
 
@@ -1174,6 +1233,306 @@ impl ScriviApp {
                 }
             });
         });
+    }
+
+    fn render_completed_actions(&mut self, ui: &mut Ui, completed_count: usize, theme_name: &str) {
+        let completed_resp = icon_text_button(
+            ui,
+            "Completed",
+            ButtonImportance::Medium,
+            theme_name,
+            icons::paint_check_circle,
+        );
+        self.snapshot.completed_page_rect = Some(completed_resp.rect);
+        if completed_resp.clicked() {
+            self.active_page = ActivePage::Completed;
+        }
+
+        ui.add_space(6.0);
+
+        let delete_label = if completed_count > 0 {
+            format!("Delete completed ({completed_count})")
+        } else {
+            "Delete completed".to_string()
+        };
+        let enabled = completed_count > 0;
+        let delete_resp = ui
+            .add_enabled_ui(enabled, |ui| {
+                icon_text_button(
+                    ui,
+                    &delete_label,
+                    ButtonImportance::Medium,
+                    theme_name,
+                    icons::paint_trash,
+                )
+            })
+            .inner;
+        self.snapshot.delete_completed_rect = Some(delete_resp.rect);
+        self.snapshot.delete_completed_enabled = enabled;
+        if enabled && delete_resp.clicked() {
+            if let Some(db) = self.db.as_mut() {
+                if let Err(err) = db.delete_completed() {
+                    self.push_error(err.to_string());
+                }
+            }
+        }
+    }
+
+    fn render_completed_header(&mut self, ui: &mut Ui, theme_name: &str) {
+        let p = palette(theme_name);
+        ui.horizontal(|ui| {
+            let back_resp = icon_text_button(
+                ui,
+                "Back",
+                ButtonImportance::Medium,
+                theme_name,
+                icons::paint_arrow_left,
+            );
+            self.snapshot.completed_back_rect = Some(back_resp.rect);
+            if back_resp.clicked() {
+                self.active_page = ActivePage::Board;
+            }
+
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("Completed items")
+                    .size(FONT_SIZE_TITLE)
+                    .strong()
+                    .color(p.foreground),
+            );
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let settings_resp = icon_text_button(
+                    ui,
+                    "Settings",
+                    ButtonImportance::Medium,
+                    theme_name,
+                    icons::paint_settings,
+                );
+                self.snapshot.settings_rect = Some(settings_resp.rect);
+                if settings_resp.clicked() {
+                    self.open_settings_modal();
+                }
+
+                if self.platform.supports_pin() {
+                    ui.add_space(6.0);
+                    self.render_pin_button(ui, theme_name);
+                }
+            });
+        });
+    }
+
+    fn render_completed_page(&mut self, ui: &mut Ui, panel_inner_rect: Rect, theme_name: &str) {
+        let p = palette(theme_name);
+        let Some(db) = self.db.as_ref() else {
+            return;
+        };
+        let items = db.list_completed_items();
+
+        let raw_avail = ui.available_rect_before_wrap();
+        let avail_rect = Rect::from_min_max(
+            pos2(panel_inner_rect.left(), raw_avail.top()),
+            pos2(
+                panel_inner_rect.right(),
+                panel_inner_rect.bottom().max(raw_avail.top()),
+            ),
+        );
+        self.outer_scroll_rect = avail_rect;
+        self.snapshot.outer_scroll_rect = avail_rect;
+
+        if items.is_empty() {
+            let mut empty_ui = ui.new_child(egui::UiBuilder::new().max_rect(avail_rect));
+            empty_ui.centered_and_justified(|ui| {
+                ui.label(
+                    RichText::new(
+                        "No completed items yet. Check off items to track them here by date.",
+                    )
+                    .color(p.muted),
+                );
+            });
+            return;
+        }
+
+        let mut grouped: BTreeMap<i64, Vec<CompletedItem>> = BTreeMap::new();
+        for item in items {
+            grouped
+                .entry(db.local_completion_day(item.completed_at))
+                .or_default()
+                .push(item);
+        }
+        let today = db.local_completion_day(now_utc_ms());
+
+        let mut delete_archived_id: Option<i64> = None;
+
+        let mut child_ui = ui.new_child(egui::UiBuilder::new().max_rect(avail_rect));
+        ScrollArea::vertical()
+            .id_salt("completed_items_scroll")
+            .auto_shrink([false, false])
+            .show(&mut child_ui, |ui| {
+                ui.set_width(avail_rect.width());
+                for (&local_day, day_items) in grouped.iter().rev() {
+                    let (year, month, day) = civil_from_days(local_day);
+                    let date_long = format_date_long(year, month, day);
+                    let date_short = format_date_short(year, month, day);
+                    let heading = if local_day == today {
+                        format!("Today — {date_long}")
+                    } else if local_day == today - 1 {
+                        format!("Yesterday — {date_long}")
+                    } else {
+                        date_long
+                    };
+                    self.snapshot.completed_date_headers.push(heading.clone());
+
+                    egui::Frame::new()
+                        .fill(p.surface)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(egui::Margin::symmetric(14, 10))
+                        .show(ui, |ui| {
+                            ui.set_width((ui.available_width()).max(120.0));
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(&heading)
+                                        .size(FONT_SIZE_HEADING)
+                                        .strong()
+                                        .color(p.foreground),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let count_label = if day_items.len() == 1 {
+                                            "1 item".to_string()
+                                        } else {
+                                            format!("{} items", day_items.len())
+                                        };
+                                        ui.label(
+                                            RichText::new(count_label)
+                                                .size(FONT_SIZE_SMALL)
+                                                .color(p.muted),
+                                        );
+                                    },
+                                );
+                            });
+
+                            ui.add_space(6.0);
+
+                            for (idx, item) in day_items.iter().enumerate() {
+                                if idx > 0 {
+                                    ui.add_space(4.0);
+                                    let (sep_rect, _) = ui.allocate_exact_size(
+                                        vec2(ui.available_width(), 1.0),
+                                        Sense::hover(),
+                                    );
+                                    ui.painter().line_segment(
+                                        [
+                                            pos2(sep_rect.left(), sep_rect.center().y),
+                                            pos2(sep_rect.right(), sep_rect.center().y),
+                                        ],
+                                        Stroke::new(1.0_f32, p.border.gamma_multiply(0.5)),
+                                    );
+                                    ui.add_space(4.0);
+                                }
+
+                                self.snapshot.completed_item_titles.push(item.title.clone());
+
+                                ui.horizontal(|ui| {
+                                    let (icon_rect, _) =
+                                        ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                                    icons::paint_check_circle(ui, icon_rect, p.primary);
+
+                                    ui.add_space(4.0);
+
+                                    // Reserve right side for category tag, date, and optional delete button
+                                    let delete_space = if item.archived { 28.0 } else { 0.0 };
+                                    let cat_label = if item.category_name.is_empty() {
+                                        String::new()
+                                    } else {
+                                        item.category_name.clone()
+                                    };
+
+                                    ui.vertical(|ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&item.title)
+                                                    .size(FONT_SIZE_BODY)
+                                                    .color(p.foreground),
+                                            )
+                                            .wrap(),
+                                        );
+                                        ui.horizontal(|ui| {
+                                            if !item.category_icon.is_empty() {
+                                                let (e_rect, _) = ui.allocate_exact_size(
+                                                    vec2(14.0, 14.0),
+                                                    Sense::hover(),
+                                                );
+                                                icons::paint_emoji_or_plus(
+                                                    ui,
+                                                    e_rect,
+                                                    &item.category_icon,
+                                                    p.muted,
+                                                    1.0,
+                                                );
+                                            }
+                                            if !cat_label.is_empty() {
+                                                ui.label(
+                                                    RichText::new(&cat_label)
+                                                        .size(FONT_SIZE_SMALL)
+                                                        .color(p.muted),
+                                                );
+                                                ui.label(
+                                                    RichText::new("•")
+                                                        .size(FONT_SIZE_SMALL)
+                                                        .color(p.muted),
+                                                );
+                                            }
+                                            ui.label(
+                                                RichText::new(&date_short)
+                                                    .size(FONT_SIZE_SMALL)
+                                                    .color(p.muted),
+                                            );
+                                        });
+                                    });
+
+                                    if item.archived {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let (btn_rect, _) = ui.allocate_exact_size(
+                                                    vec2(delete_space, 28.0),
+                                                    Sense::hover(),
+                                                );
+                                                let del_resp = icon_button_in_rect(
+                                                    ui,
+                                                    btn_rect,
+                                                    Id::new(("delete_completed_item", item.id)),
+                                                    ButtonImportance::Low,
+                                                    theme_name,
+                                                    icons::paint_trash,
+                                                );
+                                                self.snapshot
+                                                    .completed_item_delete_rects
+                                                    .push((item.id, del_resp.rect));
+                                                if del_resp.clicked() {
+                                                    delete_archived_id = Some(item.id);
+                                                }
+                                            },
+                                        );
+                                    }
+                                });
+                            }
+                        });
+
+                    ui.add_space(10.0);
+                }
+            });
+
+        if let Some(id) = delete_archived_id {
+            if let Some(db) = self.db.as_mut() {
+                if let Err(err) = db.delete_completed_item(id) {
+                    self.push_error(err.to_string());
+                }
+            }
+        }
     }
 
     fn render_category_grid(&mut self, ui: &mut Ui, panel_inner_rect: Rect, theme_name: &str) {

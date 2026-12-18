@@ -2,6 +2,7 @@ package com.scrivi.app.sync
 
 import com.scrivi.app.data.SYNC_SCHEMA_VERSION
 import com.scrivi.app.data.SyncCategory
+import com.scrivi.app.data.SyncCompletedItem
 import com.scrivi.app.data.SyncSnapshot
 import com.scrivi.app.data.SyncTombstone
 import com.scrivi.app.data.SyncTodo
@@ -27,6 +28,9 @@ fun canonicalizeSnapshot(snapshot: SyncSnapshot): SyncSnapshot {
                 .thenBy { it.position }
                 .thenBy { it.syncId }
         ),
+        completedItems = snapshot.completedItems.sortedWith(
+            compareByDescending<SyncCompletedItem> { it.completedAt }.thenBy { it.syncId }
+        ),
         tombstones = snapshot.tombstones.sortedWith(
             compareBy<SyncTombstone> { it.entityType }.thenBy { it.syncId }
         ),
@@ -49,8 +53,9 @@ fun mergeSnapshots(local: SyncSnapshot, remote: SyncSnapshot): SyncSnapshot {
     }
 
     val tombstoneMap = linkedMapOf<Pair<String, String>, Long>()
+    val syncedEntities = setOf("category", "todo", "completed_item")
     for (t in local.tombstones + remote.tombstones) {
-        if (t.syncId.isEmpty() || (t.entityType != "category" && t.entityType != "todo")) continue
+        if (t.syncId.isEmpty() || t.entityType !in syncedEntities) continue
         val key = t.entityType to t.syncId
         val prev = tombstoneMap[key]
         tombstoneMap[key] = if (prev == null) t.deletedAt else maxOf(prev, t.deletedAt)
@@ -131,6 +136,7 @@ fun mergeSnapshots(local: SyncSnapshot, remote: SyncSnapshot): SyncSnapshot {
         liveTodos[rawTodo.syncId] = rawTodo.copy(
             title = trimmedTitle,
             categorySyncId = catId,
+            completedAt = if (rawTodo.done) rawTodo.completedAt ?: rawTodo.updatedAt else null,
         )
     }
 
@@ -149,6 +155,27 @@ fun mergeSnapshots(local: SyncSnapshot, remote: SyncSnapshot): SyncSnapshot {
         }
     }
 
+    val completedById = hashMapOf<String, SyncCompletedItem>()
+    for (item in remote.completedItems + local.completedItems) {
+        if (item.syncId.isEmpty()) continue
+        val previous = completedById[item.syncId]
+        if (previous == null || item.updatedAt > previous.updatedAt) {
+            completedById[item.syncId] = item
+        }
+    }
+    val completedItems = completedById.values.mapNotNull { item ->
+        val deletedAt = tombstoneMap["completed_item" to item.syncId]
+        val title = item.title.trim()
+        if (title.isEmpty() || (deletedAt != null && deletedAt >= item.updatedAt)) {
+            null
+        } else {
+            item.copy(
+                title = title,
+                categoryIcon = item.categoryIcon.takeIf(::validCategoryIcon).orEmpty(),
+            )
+        }
+    }
+
     val tombstones = tombstoneMap.entries.map { (key, deletedAt) ->
         SyncTombstone(entityType = key.first, syncId = key.second, deletedAt = deletedAt)
     }
@@ -159,6 +186,7 @@ fun mergeSnapshots(local: SyncSnapshot, remote: SyncSnapshot): SyncSnapshot {
             theme = theme,
             categories = survivingCategories,
             todos = normalizedTodos,
+            completedItems = completedItems,
             tombstones = tombstones,
         )
     )

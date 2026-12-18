@@ -99,7 +99,7 @@ class SyncManager(
             syncMutex.withLock {
                 _state.value = SyncState.Syncing
                 try {
-                    val (resolvedCreds, changed) = withContext(Dispatchers.IO) {
+                    val (resolvedCreds, changed, needsPush) = withContext(Dispatchers.IO) {
                         val local = db.exportSyncSnapshot()
                         val (resolvedGistId, merged, etag) = if (cleanGist != null) {
                             when (val fetched = client.fetchSyncGist(cleanToken, cleanGist, null)) {
@@ -120,12 +120,13 @@ class SyncManager(
                         }
                         val savedCreds = SyncCredentials(cleanToken, resolvedGistId)
                         credentials.save(savedCreds, etag)
-                        val applied = db.applySyncSnapshot(merged)
-                        savedCreds to applied
+                        val (applied, needsPush) = db.reconcileSyncSnapshot(merged)
+                        Triple(savedCreds, applied, needsPush)
                     }
                     _credentialsState.value = resolvedCreds
                     _state.value = SyncState.Idle(System.currentTimeMillis())
                     if (changed) onDataChanged()
+                    if (needsPush) schedulePushAfterEdit()
                 } catch (e: Exception) {
                     val existing = withContext(Dispatchers.IO) { credentials.load() }
                     _credentialsState.value = existing
@@ -152,18 +153,18 @@ class SyncManager(
                 }
                 _state.value = SyncState.Syncing
                 try {
-                    val changed = withContext(Dispatchers.IO) {
+                    val (changed, needsPush) = withContext(Dispatchers.IO) {
                         val local = db.exportSyncSnapshot()
                         val etag = credentials.etag()
-                        val (applied, newEtag) = when (
+                        val (applied, needsPush, newEtag) = when (
                             val fetched = client.fetchSyncGist(creds.token, creds.gistId, etag)
                         ) {
                             FetchGistResult.NotModified -> {
                                 if (forcePush) {
                                     val patchEtag = client.updateSyncGist(creds.token, creds.gistId, local)
-                                    false to (patchEtag ?: etag)
+                                    Triple(false, db.exportSyncSnapshot() != local, patchEtag ?: etag)
                                 } else {
-                                    false to etag
+                                    Triple(false, false, etag)
                                 }
                             }
                             is FetchGistResult.Updated -> {
@@ -173,17 +174,18 @@ class SyncManager(
                                 } else {
                                     fetched.etag
                                 }
-                                val snapshotApplied = db.applySyncSnapshot(merged)
-                                snapshotApplied to finalEtag
+                                val (applied, needsPush) = db.reconcileSyncSnapshot(merged)
+                                Triple(applied, needsPush, finalEtag)
                             }
                         }
                         if (newEtag != etag) {
                             credentials.setEtag(newEtag)
                         }
-                        applied
+                        applied to needsPush
                     }
                     _state.value = SyncState.Idle(System.currentTimeMillis())
                     if (changed) onDataChanged()
+                    if (needsPush) schedulePushAfterEdit()
                 } catch (e: Exception) {
                     _state.value = SyncState.Error(e.message ?: "Sync failed")
                 }

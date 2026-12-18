@@ -65,6 +65,20 @@ pub struct SyncTodo {
     pub position: i64,
     #[serde(default)]
     pub high_priority: bool,
+    #[serde(default)]
+    pub completed_at: Option<i64>,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncCompletedItem {
+    pub sync_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub category_name: String,
+    #[serde(default)]
+    pub category_icon: String,
+    pub completed_at: i64,
     pub updated_at: i64,
 }
 
@@ -85,6 +99,8 @@ pub struct SyncSnapshot {
     #[serde(default)]
     pub todos: Vec<SyncTodo>,
     #[serde(default)]
+    pub completed_items: Vec<SyncCompletedItem>,
+    #[serde(default)]
     pub tombstones: Vec<SyncTombstone>,
 }
 
@@ -95,6 +111,7 @@ impl Default for SyncSnapshot {
             theme: SyncTheme::default(),
             categories: Vec::new(),
             todos: Vec::new(),
+            completed_items: Vec::new(),
             tombstones: Vec::new(),
         }
     }
@@ -110,6 +127,11 @@ impl SyncSnapshot {
                 .cmp(&b.category_sync_id)
                 .then_with(|| a.parent_sync_id.cmp(&b.parent_sync_id))
                 .then_with(|| a.position.cmp(&b.position))
+                .then_with(|| a.sync_id.cmp(&b.sync_id))
+        });
+        self.completed_items.sort_by(|a, b| {
+            b.completed_at
+                .cmp(&a.completed_at)
                 .then_with(|| a.sync_id.cmp(&b.sync_id))
         });
         self.tombstones.sort_by(|a, b| {
@@ -147,7 +169,11 @@ pub fn merge_snapshots(local: &SyncSnapshot, remote: &SyncSnapshot) -> SyncSnaps
 
     let mut tombstone_map: BTreeMap<(String, String), i64> = BTreeMap::new();
     for t in local.tombstones.iter().chain(remote.tombstones.iter()) {
-        if t.sync_id.is_empty() || (t.entity_type != "category" && t.entity_type != "todo") {
+        if t.sync_id.is_empty()
+            || (t.entity_type != "category"
+                && t.entity_type != "todo"
+                && t.entity_type != "completed_item")
+        {
             continue;
         }
         let key = (t.entity_type.clone(), t.sync_id.clone());
@@ -291,6 +317,9 @@ pub fn merge_snapshots(local: &SyncSnapshot, remote: &SyncSnapshot) -> SyncSnaps
             if todo.title.is_empty() {
                 return None;
             }
+            todo.completed_at = todo
+                .done
+                .then_some(todo.completed_at.unwrap_or(todo.updated_at));
             Some((todo.sync_id.clone(), todo))
         })
         .collect();
@@ -314,6 +343,54 @@ pub fn merge_snapshots(local: &SyncSnapshot, remote: &SyncSnapshot) -> SyncSnaps
         }
     }
 
+    // Merge completed_items by sync_id (LWW, tie-break remote)
+    let mut completed_by_id: HashMap<String, SyncCompletedItem> = HashMap::new();
+    for item in &remote.completed_items {
+        if item.sync_id.is_empty() {
+            continue;
+        }
+        completed_by_id
+            .entry(item.sync_id.clone())
+            .and_modify(|existing| {
+                if item.updated_at > existing.updated_at {
+                    *existing = item.clone();
+                }
+            })
+            .or_insert_with(|| item.clone());
+    }
+    for item in &local.completed_items {
+        if item.sync_id.is_empty() {
+            continue;
+        }
+        completed_by_id
+            .entry(item.sync_id.clone())
+            .and_modify(|existing| {
+                if item.updated_at > existing.updated_at {
+                    *existing = item.clone();
+                }
+            })
+            .or_insert_with(|| item.clone());
+    }
+    let live_completed: Vec<SyncCompletedItem> = completed_by_id
+        .into_values()
+        .filter_map(|mut item| {
+            let deleted_at = tombstone_map
+                .get(&("completed_item".to_string(), item.sync_id.clone()))
+                .copied();
+            if deleted_at.is_some_and(|d| d >= item.updated_at) {
+                return None;
+            }
+            item.title = item.title.trim().to_string();
+            if item.title.is_empty() {
+                return None;
+            }
+            if !valid_category_icon(&item.category_icon) {
+                item.category_icon.clear();
+            }
+            Some(item)
+        })
+        .collect();
+
     let tombstones = tombstone_map
         .into_iter()
         .map(|((entity_type, sync_id), deleted_at)| SyncTombstone {
@@ -328,6 +405,7 @@ pub fn merge_snapshots(local: &SyncSnapshot, remote: &SyncSnapshot) -> SyncSnaps
         theme,
         categories: surviving_categories,
         todos: live_todos.into_values().collect(),
+        completed_items: live_completed,
         tombstones,
     };
     merged.canonicalize();
@@ -942,6 +1020,7 @@ mod tests {
             parent_sync_id: parent_id.map(str::to_string),
             position: pos,
             high_priority: false,
+            completed_at: None,
             updated_at,
         }
     }
@@ -977,6 +1056,7 @@ mod tests {
                 todo("t-dup-item", "Report", "cat-work-local", None, 0, 210),
                 todo("t-edited", "Old title", "cat-life", None, 3, 120),
             ],
+            completed_items: vec![],
             tombstones: vec![SyncTombstone {
                 entity_type: "todo".into(),
                 sync_id: "t-deleted-parent".into(),
@@ -1007,6 +1087,7 @@ mod tests {
                 remote_edited,
                 todo("t-under-gone", "Vanished", "cat-gone", None, 0, 110),
             ],
+            completed_items: vec![],
             tombstones: vec![SyncTombstone {
                 entity_type: "category".into(),
                 sync_id: "cat-gone".into(),
@@ -1220,6 +1301,7 @@ mod tests {
             },
             categories: vec![cat("c1", "Life", 0, 10)],
             todos: vec![todo("t1", "Milk", "c1", None, 0, 10)],
+            completed_items: vec![],
             tombstones: vec![],
         };
 

@@ -57,6 +57,7 @@ data class Todo(
     val position: Long,
     val highPriority: Boolean,
     val updatedAt: Long,
+    val completedAt: Long? = null,
 )
 
 @Serializable
@@ -86,6 +87,17 @@ data class SyncTodo(
     @SerialName("parent_sync_id") val parentSyncId: String? = null,
     val position: Long,
     @SerialName("high_priority") val highPriority: Boolean = false,
+    @SerialName("completed_at") val completedAt: Long? = null,
+    @SerialName("updated_at") val updatedAt: Long,
+)
+
+@Serializable
+data class SyncCompletedItem(
+    @SerialName("sync_id") val syncId: String,
+    val title: String,
+    @SerialName("category_name") val categoryName: String = "",
+    @SerialName("category_icon") val categoryIcon: String = "",
+    @SerialName("completed_at") val completedAt: Long,
     @SerialName("updated_at") val updatedAt: Long,
 )
 
@@ -103,4 +115,5 @@ data class SyncSnapshot(
     val categories: List<SyncCategory> = emptyList(),
     val todos: List<SyncTodo> = emptyList(),
     val tombstones: List<SyncTombstone> = emptyList(),
+    @SerialName("completed_items") val completedItems: List<SyncCompletedItem> = emptyList(),
 )

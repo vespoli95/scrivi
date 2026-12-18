@@ -27,6 +27,7 @@ import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import com.scrivi.app.data.Category
 import com.scrivi.app.data.ScriviDb
+import com.scrivi.app.data.SyncCompletedItem
 import com.scrivi.app.data.Todo
 import com.scrivi.app.sync.SecureCredentials
 import com.scrivi.app.sync.SyncManager
@@ -47,6 +48,7 @@ class MainActivity : ComponentActivity() {
         val themeName: String = "Pastel",
         val categories: List<Category> = emptyList(),
         val todos: List<Todo> = emptyList(),
+        val completedItems: List<SyncCompletedItem> = emptyList(),
     )
 
     private lateinit var db: ScriviDb
@@ -99,6 +101,7 @@ class MainActivity : ComponentActivity() {
                 themeName = snap.themeName,
                 categories = snap.categories,
                 todos = snap.todos,
+                completedItems = snap.completedItems,
             )
             syncManager.initialize()
             if (syncManager.currentCredentials() != null) {
@@ -201,6 +204,11 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                val onDeleteCompleted = remember { { runDbAction { db.deleteCompleted() } } }
+                val onDeleteArchivedItem = remember {
+                    { syncId: String -> runDbAction { db.deleteArchivedItem(syncId) } }
+                }
+
                 MainScreen(
                     themeName = state.themeName,
                     categories = state.categories,
@@ -219,6 +227,9 @@ class MainActivity : ComponentActivity() {
                     onEditTodo = onEditTodo,
                     onMoveTodo = onMoveTodo,
                     onDeleteTodo = onDeleteTodo,
+                    completedItems = state.completedItems,
+                    onDeleteCompleted = onDeleteCompleted,
+                    onDeleteArchivedItem = onDeleteArchivedItem,
                 )
 
                 if (showSettings) {
@@ -362,6 +373,7 @@ class MainActivity : ComponentActivity() {
                 themeName = snap.themeName,
                 categories = snap.categories,
                 todos = snap.todos,
+                completedItems = snap.completedItems,
             )
         }
     }
@@ -384,6 +396,7 @@ class MainActivity : ComponentActivity() {
                     themeName = snap.themeName,
                     categories = snap.categories,
                     todos = snap.todos,
+                    completedItems = snap.completedItems,
                 )
                 syncManager.schedulePushAfterEdit()
             } catch (e: Exception) {
@@ -393,6 +406,7 @@ class MainActivity : ComponentActivity() {
                     themeName = snap.themeName,
                     categories = snap.categories,
                     todos = snap.todos,
+                    completedItems = snap.completedItems,
                 )
                 errorMessage.value = e.message ?: "Operation failed"
             }
@@ -428,10 +442,14 @@ class MainActivity : ComponentActivity() {
                 updates[parent.id] = allDone
             }
         }
+        val now = System.currentTimeMillis()
         return snapshot.copy(
             todos = all.map { t ->
                 val target = updates[t.id]
-                if (target != null) t.copy(done = target) else t
+                if (target == null) t else t.copy(
+                    done = target,
+                    completedAt = if (target) t.completedAt ?: now else null,
+                )
             }
         )
     }

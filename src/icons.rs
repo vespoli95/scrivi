@@ -304,6 +304,31 @@ pub fn paint_error_badge(ui: &Ui, rect: Rect, color: Color32) {
     p.circle_filled(pos2(c.x, c.y + s * 0.20), (s * 0.06).max(1.5), color);
 }
 
+pub fn paint_check_circle(ui: &Ui, rect: Rect, color: Color32) {
+    let p = ui.painter();
+    let s = rect.width().min(rect.height());
+    let c = rect.center();
+    let stroke = Stroke::new(1.6_f32, color);
+    p.circle_stroke(c, s * 0.36, stroke);
+    let p1 = pos2(c.x - s * 0.16, c.y + s * 0.01);
+    let p2 = pos2(c.x - s * 0.03, c.y + s * 0.14);
+    let p3 = pos2(c.x + s * 0.18, c.y - s * 0.12);
+    p.line_segment([p1, p2], stroke);
+    p.line_segment([p2, p3], stroke);
+}
+
+pub fn paint_arrow_left(ui: &Ui, rect: Rect, color: Color32) {
+    let p = ui.painter();
+    let s = rect.width().min(rect.height());
+    let c = rect.center();
+    let stroke = Stroke::new(1.8_f32, color);
+    let left = pos2(c.x - s * 0.26, c.y);
+    let right = pos2(c.x + s * 0.26, c.y);
+    p.line_segment([left, right], stroke);
+    p.line_segment([left, pos2(c.x - s * 0.04, c.y - s * 0.22)], stroke);
+    p.line_segment([left, pos2(c.x - s * 0.04, c.y + s * 0.22)], stroke);
+}
+
 /// Keeps helper imports tidy even when unused on specific targets.
 #[allow(dead_code)]
 fn _unused_pos_check(_: Pos2) {}

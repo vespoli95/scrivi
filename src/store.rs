@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -8,8 +8,8 @@ use uuid::Uuid;
 
 use crate::layout::{CELL_MAX_HEIGHT, CELL_MAX_WIDTH, CELL_MIN_HEIGHT, CELL_MIN_WIDTH};
 use crate::sync::{
-    now_utc_ms, SyncCategory, SyncConfig, SyncSnapshot, SyncTheme, SyncTodo, SyncTombstone,
-    SYNC_SCHEMA_VERSION,
+    now_utc_ms, SyncCategory, SyncCompletedItem, SyncConfig, SyncSnapshot, SyncTheme, SyncTodo,
+    SyncTombstone, SYNC_SCHEMA_VERSION,
 };
 use crate::theme::{valid_app_theme, valid_category_color, DEFAULT_THEME};
 
@@ -48,6 +48,73 @@ pub struct Todo {
     /// ordered among siblings sharing the same `(category_id, parent_id)`.
     pub parent_id: Option<i64>,
     pub high_priority: bool,
+    pub completed_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompletedItem {
+    pub id: i64,
+    pub title: String,
+    pub category_name: String,
+    pub category_icon: String,
+    pub completed_at: i64,
+    /// True if cleared from active categories into the completed archive;
+    /// false if still checked off in an active category.
+    pub archived: bool,
+}
+
+/// Converts days since Unix epoch (1970-01-01) to Gregorian `(year, month, day)`.
+/// Howard Hinnant's civil-from-days algorithm.
+pub fn civil_from_days(z: i64) -> (i32, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year as i32, m as u32, d as u32)
+}
+
+pub fn format_date_long(year: i32, month: u32, day: u32) -> String {
+    let month_name = match month {
+        1 => "January",
+        2 => "February",
+        3 => "March",
+        4 => "April",
+        5 => "May",
+        6 => "June",
+        7 => "July",
+        8 => "August",
+        9 => "September",
+        10 => "October",
+        11 => "November",
+        12 => "December",
+        _ => "Unknown",
+    };
+    format!("{month_name} {day}, {year}")
+}
+
+pub fn format_date_short(year: i32, month: u32, day: u32) -> String {
+    let month_name = match month {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        12 => "Dec",
+        _ => "Unk",
+    };
+    format!("{month_name} {day}, {year}")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,8 +151,10 @@ pub struct MemoryDb {
     disk: Option<Connection>,
     todos: HashMap<i64, Todo>,
     categories: HashMap<i64, Category>,
+    completed_items: HashMap<i64, CompletedItem>,
     category_sync: HashMap<i64, SyncMeta>,
     todo_sync: HashMap<i64, SyncMeta>,
+    completed_item_sync: HashMap<i64, SyncMeta>,
     tombstones: HashMap<(String, String), i64>,
     app_theme: String,
     theme_updated_at: i64,
@@ -134,8 +203,10 @@ impl MemoryDb {
             disk: Some(disk),
             todos: HashMap::new(),
             categories: HashMap::new(),
+            completed_items: HashMap::new(),
             category_sync: HashMap::new(),
             todo_sync: HashMap::new(),
+            completed_item_sync: HashMap::new(),
             tombstones: HashMap::new(),
             app_theme: String::new(),
             theme_updated_at: 0,
@@ -213,9 +284,19 @@ impl MemoryDb {
         self.migrate_todo_priority()?;
         self.recover_uncategorized()?;
         self.migrate_sync_metadata()?;
+        self.migrate_completed_items()?;
         self.load_categories()?;
 
-        let (stored_theme, theme_updated_at, sync_token, sync_gist_id, sync_etag, loaded_todos, loaded_tombstones) = {
+        let (
+            stored_theme,
+            theme_updated_at,
+            sync_token,
+            sync_gist_id,
+            sync_etag,
+            loaded_todos,
+            loaded_completed,
+            loaded_tombstones,
+        ) = {
             let conn = self.conn()?;
             let load_setting = |key: &str| -> Result<Option<String>, StoreError> {
                 conn.query_row("SELECT value FROM settings WHERE key = ?1", params![key], |row| {
@@ -234,7 +315,7 @@ impl MemoryDb {
 
             let mut stmt = conn
                 .prepare(
-                    "SELECT id, title, done, COALESCE(category_id, 0), position, parent_id, high_priority, sync_id, updated_at FROM todos",
+                    "SELECT id, title, done, COALESCE(category_id, 0), position, parent_id, high_priority, completed_at, sync_id, updated_at FROM todos",
                 )
                 .map_err(|e| StoreError::Storage(format!("load todos: {e}")))?;
             let rows = stmt
@@ -250,10 +331,11 @@ impl MemoryDb {
                             position: row.get(4)?,
                             parent_id: row.get(5)?,
                             high_priority: high_priority_int != 0,
+                            completed_at: row.get(7)?,
                         },
                         SyncMeta {
-                            sync_id: row.get(7)?,
-                            updated_at: row.get(8)?,
+                            sync_id: row.get(8)?,
+                            updated_at: row.get(9)?,
                         },
                     ))
                 })
@@ -262,6 +344,36 @@ impl MemoryDb {
             let mut loaded_todos = Vec::new();
             for row in rows {
                 loaded_todos.push(row.map_err(|e| StoreError::Storage(format!("read todo: {e}")))?);
+            }
+
+            let mut c_stmt = conn
+                .prepare(
+                    "SELECT id, title, category_name, category_icon, completed_at, sync_id, updated_at FROM completed_items",
+                )
+                .map_err(|e| StoreError::Storage(format!("load completed items: {e}")))?;
+            let c_rows = c_stmt
+                .query_map([], |row| {
+                    Ok((
+                        CompletedItem {
+                            id: row.get(0)?,
+                            title: row.get(1)?,
+                            category_name: row.get(2)?,
+                            category_icon: row.get(3)?,
+                            completed_at: row.get(4)?,
+                            archived: true,
+                        },
+                        SyncMeta {
+                            sync_id: row.get(5)?,
+                            updated_at: row.get(6)?,
+                        },
+                    ))
+                })
+                .map_err(|e| StoreError::Storage(format!("load completed items: {e}")))?;
+            let mut loaded_completed = Vec::new();
+            for row in c_rows {
+                loaded_completed.push(
+                    row.map_err(|e| StoreError::Storage(format!("read completed item: {e}")))?,
+                );
             }
 
             let mut t_stmt = conn
@@ -289,6 +401,7 @@ impl MemoryDb {
                 sync_gist_id,
                 sync_etag,
                 loaded_todos,
+                loaded_completed,
                 loaded_tombstones,
             )
         };
@@ -318,10 +431,19 @@ impl MemoryDb {
             self.todo_sync.insert(item.id, meta);
             self.todos.insert(item.id, item);
         }
+        for (item, meta) in loaded_completed {
+            self.last_timestamp_ms = self
+                .last_timestamp_ms
+                .max(meta.updated_at)
+                .max(item.completed_at);
+            self.completed_item_sync.insert(item.id, meta);
+            self.completed_items.insert(item.id, item);
+        }
         for (entity_type, sync_id, deleted_at) in loaded_tombstones {
             self.last_timestamp_ms = self.last_timestamp_ms.max(deleted_at);
             self.tombstones.insert((entity_type, sync_id), deleted_at);
         }
+        self.move_empty_categories_to_end()?;
         Ok(())
     }
 
@@ -557,6 +679,115 @@ impl MemoryDb {
         Ok(())
     }
 
+    fn migrate_completed_items(&mut self) -> Result<(), StoreError> {
+        let now = now_utc_ms();
+        let conn = self.conn_mut()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| StoreError::Storage(format!("begin completed items migration: {e}")))?;
+        if !Self::table_has_column(&tx, "todos", "completed_at")? {
+            tx.execute_batch("ALTER TABLE todos ADD COLUMN completed_at INTEGER")
+                .map_err(|e| StoreError::Storage(format!("migrate todos completed_at: {e}")))?;
+        }
+        tx.execute(
+            "UPDATE todos SET completed_at = CASE WHEN updated_at > 0 THEN updated_at ELSE ?1 END WHERE done = 1 AND completed_at IS NULL",
+            params![now],
+        )
+        .map_err(|e| StoreError::Storage(format!("backfill completed_at: {e}")))?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS completed_items (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 title TEXT NOT NULL,
+                 category_name TEXT NOT NULL DEFAULT '',
+                 category_icon TEXT NOT NULL DEFAULT '',
+                 completed_at INTEGER NOT NULL,
+                 sync_id TEXT NOT NULL UNIQUE,
+                 updated_at INTEGER NOT NULL DEFAULT 0
+             );",
+        )
+        .map_err(|e| StoreError::Storage(format!("create completed_items table: {e}")))?;
+        tx.commit()
+            .map_err(|e| StoreError::Storage(format!("save completed items migration: {e}")))?;
+        Ok(())
+    }
+
+    pub(crate) fn local_completion_day(&self, timestamp_ms: i64) -> i64 {
+        self.conn()
+            .and_then(|conn| {
+                conn.query_row(
+                    "SELECT unixepoch(date(?1, 'unixepoch', 'localtime')) / 86400",
+                    [timestamp_ms.div_euclid(1000)],
+                    |row| row.get(0),
+                )
+                .map_err(|e| StoreError::Storage(format!("read local date: {e}")))
+            })
+            .unwrap_or_else(|_| timestamp_ms.div_euclid(86_400_000))
+    }
+
+    /// Moves any empty categories (categories with no items) to the end of the ordering,
+    /// preserving the relative order of non-empty categories and of empty categories.
+    pub fn move_empty_categories_to_end(&mut self) -> Result<bool, StoreError> {
+        let occupied = self.todos.values().map(|todo| todo.category_id).collect();
+        let Some(reordered) = self.empty_categories_order(&occupied, &HashSet::new()) else {
+            return Ok(false);
+        };
+        let now = self.next_timestamp_ms();
+        let tx = self
+            .conn_mut()?
+            .transaction()
+            .map_err(|e| StoreError::Storage(format!("begin empty category reorder: {e}")))?;
+        Self::write_category_order(&tx, Some(&reordered), now)?;
+        tx.commit()
+            .map_err(|e| StoreError::Storage(format!("save category order: {e}")))?;
+        self.cache_category_order(Some(reordered), now);
+        self.local_revision += 1;
+        Ok(true)
+    }
+
+    fn empty_categories_order(
+        &self,
+        occupied: &HashSet<i64>,
+        previously_occupied: &HashSet<i64>,
+    ) -> Option<Vec<Category>> {
+        let ordered = self.list_categories();
+        let mut reordered = ordered.clone();
+        reordered.sort_by_key(|category| {
+            if occupied.contains(&category.id) {
+                0
+            } else if previously_occupied.contains(&category.id) {
+                2
+            } else {
+                1
+            }
+        });
+        (ordered != reordered).then_some(reordered)
+    }
+
+    fn write_category_order(
+        tx: &rusqlite::Transaction<'_>,
+        reordered: Option<&[Category]>,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        for (pos, category) in reordered.unwrap_or_default().iter().enumerate() {
+            tx.execute(
+                "UPDATE categories SET position = ?1, updated_at = ?2 WHERE id = ?3",
+                params![pos as i64, now, category.id],
+            )
+            .map_err(|e| StoreError::Storage(format!("save category order: {e}")))?;
+        }
+        Ok(())
+    }
+
+    fn cache_category_order(&mut self, reordered: Option<Vec<Category>>, now: i64) {
+        for (pos, mut category) in reordered.unwrap_or_default().into_iter().enumerate() {
+            category.position = pos as i64;
+            if let Some(meta) = self.category_sync.get_mut(&category.id) {
+                meta.updated_at = now;
+            }
+            self.categories.insert(category.id, category);
+        }
+    }
+
     fn load_categories(&mut self) -> Result<(), StoreError> {
         let loaded = {
             let conn = self.conn()?;
@@ -730,6 +961,22 @@ impl MemoryDb {
                 parent_sync_id,
                 position: item.position,
                 high_priority: item.high_priority,
+                completed_at: item.completed_at,
+                updated_at: meta.updated_at,
+            });
+        }
+
+        let mut completed_items = Vec::with_capacity(self.completed_items.len());
+        for item in self.completed_items.values() {
+            let Some(meta) = self.completed_item_sync.get(&item.id) else {
+                continue;
+            };
+            completed_items.push(SyncCompletedItem {
+                sync_id: meta.sync_id.clone(),
+                title: item.title.clone(),
+                category_name: item.category_name.clone(),
+                category_icon: item.category_icon.clone(),
+                completed_at: item.completed_at,
                 updated_at: meta.updated_at,
             });
         }
@@ -752,6 +999,7 @@ impl MemoryDb {
             },
             categories,
             todos,
+            completed_items,
             tombstones,
         };
         snapshot.canonicalize();
@@ -782,6 +1030,11 @@ impl MemoryDb {
             .collect();
         let existing_todo_ids: HashMap<&str, i64> = self
             .todo_sync
+            .iter()
+            .map(|(&id, meta)| (meta.sync_id.as_str(), id))
+            .collect();
+        let existing_completed_ids: HashMap<&str, i64> = self
+            .completed_item_sync
             .iter()
             .map(|(&id, meta)| (meta.sync_id.as_str(), id))
             .collect();
@@ -882,6 +1135,7 @@ impl MemoryDb {
                     position: st.position,
                     parent_id,
                     high_priority: st.high_priority,
+                    completed_at: st.done.then_some(st.completed_at.unwrap_or(st.updated_at)),
                 },
             );
             new_todo_sync.insert(
@@ -889,6 +1143,43 @@ impl MemoryDb {
                 SyncMeta {
                     sync_id: st.sync_id.clone(),
                     updated_at: st.updated_at,
+                },
+            );
+        }
+
+        let mut next_completed_id = self.completed_items.keys().copied().max().unwrap_or(0) + 1;
+        let mut new_completed = HashMap::with_capacity(target.completed_items.len());
+        let mut new_completed_sync = HashMap::with_capacity(target.completed_items.len());
+        for sc in &target.completed_items {
+            let id = match existing_completed_ids.get(sc.sync_id.as_str()) {
+                Some(&existing_id) => existing_id,
+                None => {
+                    let assigned = next_completed_id;
+                    next_completed_id += 1;
+                    assigned
+                }
+            };
+            let category_icon = if valid_category_icon(&sc.category_icon) {
+                sc.category_icon.clone()
+            } else {
+                String::new()
+            };
+            new_completed.insert(
+                id,
+                CompletedItem {
+                    id,
+                    title: sc.title.clone(),
+                    category_name: sc.category_name.clone(),
+                    category_icon,
+                    completed_at: sc.completed_at,
+                    archived: true,
+                },
+            );
+            new_completed_sync.insert(
+                id,
+                SyncMeta {
+                    sync_id: sc.sync_id.clone(),
+                    updated_at: sc.updated_at,
                 },
             );
         }
@@ -908,6 +1199,8 @@ impl MemoryDb {
             .map_err(|e| StoreError::Storage(format!("clear todos for sync: {e}")))?;
         tx.execute("DELETE FROM categories", [])
             .map_err(|e| StoreError::Storage(format!("clear categories for sync: {e}")))?;
+        tx.execute("DELETE FROM completed_items", [])
+            .map_err(|e| StoreError::Storage(format!("clear completed items for sync: {e}")))?;
         tx.execute("DELETE FROM sync_tombstones", [])
             .map_err(|e| StoreError::Storage(format!("clear tombstones for sync: {e}")))?;
 
@@ -935,8 +1228,8 @@ impl MemoryDb {
         for (&id, item) in new_todos.iter().filter(|(_, t)| t.parent_id.is_none()) {
             let meta = &new_todo_sync[&id];
             tx.execute(
-                "INSERT INTO todos (id, title, done, category_id, position, parent_id, high_priority, sync_id, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT INTO todos (id, title, done, category_id, position, parent_id, high_priority, completed_at, sync_id, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     item.id,
                     item.title,
@@ -945,6 +1238,7 @@ impl MemoryDb {
                     item.position,
                     item.parent_id,
                     item.high_priority,
+                    item.completed_at,
                     meta.sync_id,
                     meta.updated_at,
                 ],
@@ -954,8 +1248,8 @@ impl MemoryDb {
         for (&id, item) in new_todos.iter().filter(|(_, t)| t.parent_id.is_some()) {
             let meta = &new_todo_sync[&id];
             tx.execute(
-                "INSERT INTO todos (id, title, done, category_id, position, parent_id, high_priority, sync_id, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT INTO todos (id, title, done, category_id, position, parent_id, high_priority, completed_at, sync_id, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     item.id,
                     item.title,
@@ -964,11 +1258,30 @@ impl MemoryDb {
                     item.position,
                     item.parent_id,
                     item.high_priority,
+                    item.completed_at,
                     meta.sync_id,
                     meta.updated_at,
                 ],
             )
             .map_err(|e| StoreError::Storage(format!("insert synced subtodo: {e}")))?;
+        }
+
+        for (&id, item) in &new_completed {
+            let meta = &new_completed_sync[&id];
+            tx.execute(
+                "INSERT INTO completed_items (id, title, category_name, category_icon, completed_at, sync_id, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    item.id,
+                    item.title,
+                    item.category_name,
+                    item.category_icon,
+                    item.completed_at,
+                    meta.sync_id,
+                    meta.updated_at,
+                ],
+            )
+            .map_err(|e| StoreError::Storage(format!("insert synced completed item: {e}")))?;
         }
 
         for ((entity_type, sync_id), deleted_at) in &new_tombstones {
@@ -999,6 +1312,9 @@ impl MemoryDb {
         for meta in new_todo_sync.values() {
             self.last_timestamp_ms = self.last_timestamp_ms.max(meta.updated_at);
         }
+        for meta in new_completed_sync.values() {
+            self.last_timestamp_ms = self.last_timestamp_ms.max(meta.updated_at);
+        }
         for &deleted_at in new_tombstones.values() {
             self.last_timestamp_ms = self.last_timestamp_ms.max(deleted_at);
         }
@@ -1008,6 +1324,8 @@ impl MemoryDb {
         self.category_sync = new_category_sync;
         self.todos = new_todos;
         self.todo_sync = new_todo_sync;
+        self.completed_items = new_completed;
+        self.completed_item_sync = new_completed_sync;
         self.tombstones = new_tombstones;
         self.app_theme = theme_value;
         self.theme_updated_at = theme_updated_at;
@@ -1068,6 +1386,7 @@ impl MemoryDb {
                 position,
                 parent_id: None,
                 high_priority: false,
+                completed_at: None,
             },
         );
         self.local_revision += 1;
@@ -1334,10 +1653,15 @@ impl MemoryDb {
             })
             .collect();
 
+        let to_archive = self.completed_records(
+            self.todos.values().filter(|todo| todo.category_id == id),
+            now,
+        );
         let conn = self.conn_mut()?;
         let tx = conn
             .transaction()
             .map_err(|e| StoreError::Storage(format!("begin category deletion: {e}")))?;
+        let archived_records = Self::write_completed_records(&tx, to_archive)?;
         tx.execute(
             "DELETE FROM todos WHERE category_id = ?1 AND parent_id IS NOT NULL",
             params![id],
@@ -1368,6 +1692,7 @@ impl MemoryDb {
         tx.commit()
             .map_err(|e| StoreError::Storage(format!("save category deletion: {e}")))?;
 
+        self.cache_completed_records(archived_records);
         self.categories.remove(&id);
         self.category_sync.remove(&id);
         if let Some(c_sync) = cat_sync_id {
@@ -1544,6 +1869,7 @@ impl MemoryDb {
             return Err(StoreError::Validation("invalid todo position".into()));
         }
         let old_parent = item.parent_id;
+        let old_category_id = item.category_id;
         item.category_id = category_id;
         item.parent_id = parent_id;
         remaining.insert(index as usize, item);
@@ -1573,6 +1899,22 @@ impl MemoryDb {
             }
         }
 
+        let reordered_categories = if old_category_id != category_id {
+            let occupied: HashSet<_> = self
+                .todos
+                .values()
+                .filter(|t| t.id != id && t.parent_id != Some(id))
+                .map(|t| t.category_id)
+                .chain([category_id])
+                .collect();
+            if occupied.contains(&old_category_id) {
+                None
+            } else {
+                self.empty_categories_order(&occupied, &HashSet::from([old_category_id]))
+            }
+        } else {
+            None
+        };
         let now = self.next_timestamp_ms();
         let conn = self.conn_mut()?;
         let tx = conn
@@ -1593,12 +1935,14 @@ impl MemoryDb {
             .map_err(|e| StoreError::Storage(format!("move sub-category todos: {e}")))?;
         }
         for (parent, done) in &parent_done_updates {
+            let completed_at = if *done { Some(now) } else { None };
             tx.execute(
-                "UPDATE todos SET done = ?1, updated_at = ?2 WHERE id = ?3",
-                params![done, now, parent],
+                "UPDATE todos SET done = ?1, completed_at = ?2, updated_at = ?3 WHERE id = ?4",
+                params![done, completed_at, now, parent],
             )
             .map_err(|e| StoreError::Storage(format!("save completion: {e}")))?;
         }
+        Self::write_category_order(&tx, reordered_categories.as_deref(), now)?;
         tx.commit()
             .map_err(|e| StoreError::Storage(format!("save todo order: {e}")))?;
 
@@ -1622,11 +1966,13 @@ impl MemoryDb {
         for (parent, done) in parent_done_updates {
             if let Some(t) = self.todos.get_mut(&parent) {
                 t.done = done;
+                t.completed_at = if done { Some(now) } else { None };
             }
             if let Some(meta) = self.todo_sync.get_mut(&parent) {
                 meta.updated_at = now;
             }
         }
+        self.cache_category_order(reordered_categories, now);
         self.local_revision += 1;
         Ok(())
     }
@@ -1658,23 +2004,41 @@ impl MemoryDb {
         }
 
         let now = self.next_timestamp_ms();
+        let resolved_updates: Vec<(i64, bool, Option<i64>)> = updates
+            .into_iter()
+            .map(|(target, value)| {
+                let completed_at = if value {
+                    Some(
+                        self.todos
+                            .get(&target)
+                            .and_then(|t| if t.done { t.completed_at } else { None })
+                            .unwrap_or(now),
+                    )
+                } else {
+                    None
+                };
+                (target, value, completed_at)
+            })
+            .collect();
+
         let conn = self.conn_mut()?;
         let tx = conn
             .transaction()
             .map_err(|e| StoreError::Storage(format!("begin completion: {e}")))?;
-        for (target, value) in &updates {
+        for (target, value, completed_at) in &resolved_updates {
             tx.execute(
-                "UPDATE todos SET done = ?1, updated_at = ?2 WHERE id = ?3",
-                params![value, now, target],
+                "UPDATE todos SET done = ?1, completed_at = ?2, updated_at = ?3 WHERE id = ?4",
+                params![value, completed_at, now, target],
             )
             .map_err(|e| StoreError::Storage(format!("save completion: {e}")))?;
         }
         tx.commit()
             .map_err(|e| StoreError::Storage(format!("save completion: {e}")))?;
 
-        for (target, value) in updates {
+        for (target, value, completed_at) in resolved_updates {
             if let Some(t) = self.todos.get_mut(&target) {
                 t.done = value;
+                t.completed_at = completed_at;
             }
             if let Some(meta) = self.todo_sync.get_mut(&target) {
                 meta.updated_at = now;
@@ -1707,8 +2071,87 @@ impl MemoryDb {
     }
 
     /// Deletes a todo. Deleting a sub-category also deletes the todos nested under it.
+    /// Any deleted todo that was completed is preserved in `completed_items`.
+    /// If deleting this todo leaves its category empty, that category is automatically moved
+    /// to the end of the category ordering.
+    fn completed_records<'a>(
+        &self,
+        todos: impl Iterator<Item = &'a Todo>,
+        now: i64,
+    ) -> Vec<SyncCompletedItem> {
+        todos
+            .filter(|todo| todo.done)
+            .map(|todo| {
+                let meta = self.todo_sync.get(&todo.id);
+                let (category_name, category_icon) = self
+                    .categories
+                    .get(&todo.category_id)
+                    .map(|category| (category.name.clone(), category.icon.clone()))
+                    .unwrap_or_default();
+                SyncCompletedItem {
+                    sync_id: meta
+                        .map_or_else(|| Uuid::new_v4().to_string(), |meta| meta.sync_id.clone()),
+                    title: todo.title.clone(),
+                    category_name,
+                    category_icon,
+                    completed_at: todo
+                        .completed_at
+                        .unwrap_or_else(|| meta.map_or(now, |meta| meta.updated_at)),
+                    updated_at: now,
+                }
+            })
+            .collect()
+    }
+
+    fn write_completed_records(
+        tx: &rusqlite::Transaction<'_>,
+        items: Vec<SyncCompletedItem>,
+    ) -> Result<Vec<(CompletedItem, SyncMeta)>, StoreError> {
+        let mut archived = Vec::with_capacity(items.len());
+        for item in items {
+            let id = tx.query_row(
+                "INSERT INTO completed_items (title, category_name, category_icon, completed_at, sync_id, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(sync_id) DO UPDATE SET
+                     title = excluded.title,
+                     category_name = excluded.category_name,
+                     category_icon = excluded.category_icon,
+                     completed_at = excluded.completed_at,
+                     updated_at = excluded.updated_at
+                 RETURNING id",
+                params![item.title, item.category_name, item.category_icon, item.completed_at, item.sync_id, item.updated_at],
+                |row| row.get(0),
+            )
+            .map_err(|e| StoreError::Storage(format!("archive completed todo: {e}")))?;
+            archived.push((
+                CompletedItem {
+                    id,
+                    title: item.title,
+                    category_name: item.category_name,
+                    category_icon: item.category_icon,
+                    completed_at: item.completed_at,
+                    archived: true,
+                },
+                SyncMeta {
+                    sync_id: item.sync_id,
+                    updated_at: item.updated_at,
+                },
+            ));
+        }
+        Ok(archived)
+    }
+
+    fn cache_completed_records(&mut self, archived: Vec<(CompletedItem, SyncMeta)>) {
+        for (item, meta) in archived {
+            self.completed_item_sync.insert(item.id, meta);
+            self.completed_items.insert(item.id, item);
+        }
+    }
+
     pub fn delete(&mut self, id: i64) -> Result<(), StoreError> {
-        let Some(old_parent) = self.todos.get(&id).map(|t| t.parent_id) else {
+        let Some((old_parent, old_category_id)) =
+            self.todos.get(&id).map(|t| (t.parent_id, t.category_id))
+        else {
             return Err(StoreError::TodoNotFound);
         };
         let parent_done_update = old_parent.and_then(|p| {
@@ -1728,21 +2171,37 @@ impl MemoryDb {
         });
 
         let now = self.next_timestamp_ms();
-        let deleted_ids_and_sync: Vec<(i64, String)> = self
+        let deleted_todos: Vec<Todo> = self
             .todos
             .values()
             .filter(|t| t.id == id || t.parent_id == Some(id))
-            .filter_map(|t| {
-                self.todo_sync
-                    .get(&t.id)
-                    .map(|m| (t.id, m.sync_id.clone()))
-            })
+            .cloned()
             .collect();
+        let deleted_ids_and_sync: Vec<(i64, String)> = deleted_todos
+            .iter()
+            .filter_map(|t| self.todo_sync.get(&t.id).map(|m| (t.id, m.sync_id.clone())))
+            .collect();
+        let to_archive = self.completed_records(deleted_todos.iter(), now);
+
+        let occupied: HashSet<_> = self
+            .todos
+            .values()
+            .filter(|t| t.id != id && t.parent_id != Some(id))
+            .map(|t| t.category_id)
+            .collect();
+        let reordered_categories = if occupied.contains(&old_category_id) {
+            None
+        } else {
+            self.empty_categories_order(&occupied, &HashSet::from([old_category_id]))
+        };
 
         let conn = self.conn_mut()?;
         let tx = conn
             .transaction()
             .map_err(|e| StoreError::Storage(format!("begin todo deletion: {e}")))?;
+
+        let archived_records = Self::write_completed_records(&tx, to_archive)?;
+
         tx.execute("DELETE FROM todos WHERE parent_id = ?1", params![id])
             .map_err(|e| StoreError::Storage(format!("delete sub-category todos: {e}")))?;
         tx.execute("DELETE FROM todos WHERE id = ?1", params![id])
@@ -1757,14 +2216,17 @@ impl MemoryDb {
             .map_err(|e| StoreError::Storage(format!("record todo tombstone: {e}")))?;
         }
         if let Some((parent, done)) = parent_done_update {
+            let completed_at = if done { Some(now) } else { None };
             tx.execute(
-                "UPDATE todos SET done = ?1, updated_at = ?2 WHERE id = ?3",
-                params![done, now, parent],
+                "UPDATE todos SET done = ?1, completed_at = ?2, updated_at = ?3 WHERE id = ?4",
+                params![done, completed_at, now, parent],
             )
             .map_err(|e| StoreError::Storage(format!("save completion: {e}")))?;
         }
+        Self::write_category_order(&tx, reordered_categories.as_deref(), now)?;
         tx.commit()
             .map_err(|e| StoreError::Storage(format!("save todo deletion: {e}")))?;
+
         self.todos
             .retain(|_, item| item.id != id && item.parent_id != Some(id));
         for (tid, t_sync) in deleted_ids_and_sync {
@@ -1774,16 +2236,185 @@ impl MemoryDb {
                 .and_modify(|d| *d = (*d).max(now))
                 .or_insert(now);
         }
+        self.cache_completed_records(archived_records);
         if let Some((parent, done)) = parent_done_update {
             if let Some(g) = self.todos.get_mut(&parent) {
                 g.done = done;
+                g.completed_at = if done { Some(now) } else { None };
             }
             if let Some(meta) = self.todo_sync.get_mut(&parent) {
                 meta.updated_at = now;
             }
         }
+        self.cache_category_order(reordered_categories, now);
         self.local_revision += 1;
         Ok(())
+    }
+
+    /// Deletes all completed todos across all categories, archiving them into `completed_items`
+    /// with their completion dates, and moves any categories that become empty to the end.
+    pub fn delete_completed(&mut self) -> Result<usize, StoreError> {
+        let completed_todos: Vec<Todo> = self.todos.values().filter(|t| t.done).cloned().collect();
+        if completed_todos.is_empty() {
+            return Ok(0);
+        }
+
+        let now = self.next_timestamp_ms();
+        let completed_ids: HashSet<i64> = completed_todos.iter().map(|t| t.id).collect();
+        let unparent_children: Vec<i64> = self
+            .todos
+            .values()
+            .filter(|t| !t.done && t.parent_id.is_some_and(|pid| completed_ids.contains(&pid)))
+            .map(|t| t.id)
+            .collect();
+
+        let deleted_ids_and_sync: Vec<(i64, String)> = completed_todos
+            .iter()
+            .filter_map(|t| self.todo_sync.get(&t.id).map(|m| (t.id, m.sync_id.clone())))
+            .collect();
+
+        let to_archive = self.completed_records(completed_todos.iter(), now);
+
+        let previously_occupied = self.todos.values().map(|t| t.category_id).collect();
+        let occupied = self
+            .todos
+            .values()
+            .filter(|t| !t.done)
+            .map(|t| t.category_id)
+            .collect();
+        let reordered_categories = self.empty_categories_order(&occupied, &previously_occupied);
+
+        let conn = self.conn_mut()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| StoreError::Storage(format!("begin delete completed: {e}")))?;
+
+        let archived_records = Self::write_completed_records(&tx, to_archive)?;
+
+        for child_id in &unparent_children {
+            tx.execute(
+                "UPDATE todos SET parent_id = NULL, updated_at = ?1 WHERE id = ?2",
+                params![now, child_id],
+            )
+            .map_err(|e| StoreError::Storage(format!("unparent active child: {e}")))?;
+        }
+        tx.execute(
+            "DELETE FROM todos WHERE done = 1 AND parent_id IS NOT NULL",
+            [],
+        )
+        .map_err(|e| StoreError::Storage(format!("delete completed subtodos: {e}")))?;
+        tx.execute("DELETE FROM todos WHERE done = 1", [])
+            .map_err(|e| StoreError::Storage(format!("delete completed todos: {e}")))?;
+
+        for (_, t_sync) in &deleted_ids_and_sync {
+            tx.execute(
+                "INSERT INTO sync_tombstones (entity_type, sync_id, deleted_at)
+                 VALUES ('todo', ?1, ?2)
+                 ON CONFLICT(entity_type, sync_id) DO UPDATE SET deleted_at = MAX(deleted_at, excluded.deleted_at)",
+                params![t_sync, now],
+            )
+            .map_err(|e| StoreError::Storage(format!("record todo tombstone: {e}")))?;
+        }
+
+        Self::write_category_order(&tx, reordered_categories.as_deref(), now)?;
+
+        tx.commit()
+            .map_err(|e| StoreError::Storage(format!("save delete completed: {e}")))?;
+
+        let deleted_count = completed_ids.len();
+        self.todos.retain(|id, _| !completed_ids.contains(id));
+        for child_id in unparent_children {
+            if let Some(t) = self.todos.get_mut(&child_id) {
+                t.parent_id = None;
+            }
+            if let Some(meta) = self.todo_sync.get_mut(&child_id) {
+                meta.updated_at = now;
+            }
+        }
+        for (tid, t_sync) in deleted_ids_and_sync {
+            self.todo_sync.remove(&tid);
+            self.tombstones
+                .entry(("todo".into(), t_sync))
+                .and_modify(|d| *d = (*d).max(now))
+                .or_insert(now);
+        }
+        self.cache_completed_records(archived_records);
+        self.cache_category_order(reordered_categories, now);
+        self.local_revision += 1;
+        Ok(deleted_count)
+    }
+
+    /// Permanently removes an archived item from the completed items history.
+    pub fn delete_completed_item(&mut self, id: i64) -> Result<(), StoreError> {
+        if !self.completed_items.contains_key(&id) {
+            return Err(StoreError::TodoNotFound);
+        }
+        let now = self.next_timestamp_ms();
+        let sync_id = self.completed_item_sync.get(&id).map(|m| m.sync_id.clone());
+
+        let conn = self.conn_mut()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| StoreError::Storage(format!("begin completed item deletion: {e}")))?;
+        tx.execute("DELETE FROM completed_items WHERE id = ?1", params![id])
+            .map_err(|e| StoreError::Storage(format!("delete completed item: {e}")))?;
+        if let Some(ref c_sync) = sync_id {
+            tx.execute(
+                "INSERT INTO sync_tombstones (entity_type, sync_id, deleted_at)
+                 VALUES ('completed_item', ?1, ?2)
+                 ON CONFLICT(entity_type, sync_id) DO UPDATE SET deleted_at = MAX(deleted_at, excluded.deleted_at)",
+                params![c_sync, now],
+            )
+            .map_err(|e| StoreError::Storage(format!("record completed item tombstone: {e}")))?;
+        }
+        tx.commit()
+            .map_err(|e| StoreError::Storage(format!("save completed item deletion: {e}")))?;
+
+        self.completed_items.remove(&id);
+        self.completed_item_sync.remove(&id);
+        if let Some(c_sync) = sync_id {
+            self.tombstones
+                .entry(("completed_item".into(), c_sync))
+                .and_modify(|d| *d = (*d).max(now))
+                .or_insert(now);
+        }
+        self.local_revision += 1;
+        Ok(())
+    }
+
+    pub fn completed_todo_count(&self) -> usize {
+        self.todos.values().filter(|t| t.done).count()
+    }
+
+    /// Lists all completed items (both archived completed items and currently checked-off active todos),
+    /// ordered newest completion timestamp first.
+    pub fn list_completed_items(&self) -> Vec<CompletedItem> {
+        let mut items: Vec<CompletedItem> = self.completed_items.values().cloned().collect();
+        for t in self.todos.values().filter(|t| t.done) {
+            let (category_name, category_icon) = self
+                .categories
+                .get(&t.category_id)
+                .map(|c| (c.name.clone(), c.icon.clone()))
+                .unwrap_or_default();
+            let completed_at = t
+                .completed_at
+                .unwrap_or_else(|| self.todo_sync.get(&t.id).map(|m| m.updated_at).unwrap_or(0));
+            items.push(CompletedItem {
+                id: t.id,
+                title: t.title.clone(),
+                category_name,
+                category_icon,
+                completed_at,
+                archived: false,
+            });
+        }
+        items.sort_by(|a, b| {
+            b.completed_at
+                .cmp(&a.completed_at)
+                .then_with(|| a.title.cmp(&b.title))
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        items
     }
 }
 
@@ -1922,6 +2553,7 @@ mod tests {
             db.add_in_category(title, groups[0].id).unwrap();
         }
         db.add_in_category("D", groups[1].id).unwrap();
+        db.add_in_category("H", groups[2].id).unwrap();
         let items = db.list();
         db.set_done(items[1].id, true).unwrap();
         db.move_category(groups[2].id, 0).unwrap();
@@ -2036,8 +2668,10 @@ mod tests {
                 height: None,
             }
         );
+        let todos = db.list();
+        assert!(todos[0].completed_at.is_some());
         assert_eq!(
-            db.list(),
+            todos,
             vec![Todo {
                 id: 1,
                 title: "Keep".into(),
@@ -2046,6 +2680,7 @@ mod tests {
                 position: 1,
                 parent_id: None,
                 high_priority: false,
+                completed_at: todos[0].completed_at,
             }]
         );
         db.set_category_icon(1, "💼").unwrap();
@@ -2109,6 +2744,8 @@ mod tests {
         let groups = db.list_categories();
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].name, "Recovered todos");
+        let todos = db.list();
+        assert!(todos[1].completed_at.is_some());
         let expected = vec![
             Todo {
                 id: 1,
@@ -2118,6 +2755,7 @@ mod tests {
                 position: 1,
                 parent_id: None,
                 high_priority: false,
+                completed_at: None,
             },
             Todo {
                 id: 2,
@@ -2127,9 +2765,10 @@ mod tests {
                 position: 2,
                 parent_id: None,
                 high_priority: false,
+                completed_at: todos[1].completed_at,
             },
         ];
-        assert_eq!(db.list(), expected);
+        assert_eq!(todos, expected);
 
         db.add_category("Work").unwrap();
         let work_id = db.list_categories()[1].id;
@@ -2154,8 +2793,10 @@ mod tests {
         let mut db = MemoryDb::open(&path).unwrap();
         let groups = db.list_categories();
         assert_eq!(groups.len(), 2);
-        assert_eq!(groups[1].name, "Recovered todos 2");
-        assert_eq!(db.list()[0].category_id, groups[1].id);
+        // Empty "Recovered todos" is automatically moved to the end on opening
+        assert_eq!(groups[0].name, "Recovered todos 2");
+        assert_eq!(groups[1].name, "Recovered todos");
+        assert_eq!(db.list()[0].category_id, groups[0].id);
         db.close().unwrap();
     }
 
@@ -2774,6 +3415,7 @@ mod tests {
             parent_sync_id: None,
             position: 0,
             high_priority: true,
+            completed_at: None,
             updated_at: 9999,
         });
         let rev_before_apply = db.local_revision();
@@ -2794,5 +3436,145 @@ mod tests {
         assert_eq!(db.sync_config(), None);
         assert_eq!(db.sync_etag(), None);
         db.close().unwrap();
+    }
+
+    #[test]
+    fn test_delete_completed_archives_with_dates_and_reorders_empty_categories() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("todos.sqlite");
+        let mut db = MemoryDb::open(&path).unwrap();
+
+        let life = db.add_category_with_icon("Life", "🏠").unwrap();
+        let work = db.add_category_with_icon("Work", "💼").unwrap();
+        let home = db.add_category("Home").unwrap();
+
+        let t1 = db.add_in_category("Buy milk", life).unwrap();
+        let t2 = db.add_in_category("Send report", work).unwrap();
+        let t3 = db.add_in_category("Plan sprint", work).unwrap();
+        let t4 = db.add_in_category("Clean desk", home).unwrap();
+
+        assert_eq!(db.completed_todo_count(), 0);
+        assert!(db.todo(t1).unwrap().completed_at.is_none());
+
+        db.set_done(t1, true).unwrap();
+        db.set_done(t2, true).unwrap();
+        db.set_done(t4, true).unwrap();
+        // Uncheck t4 to verify completed_at clears
+        assert!(db.todo(t4).unwrap().completed_at.is_some());
+        db.set_done(t4, false).unwrap();
+        assert!(db.todo(t4).unwrap().completed_at.is_none());
+
+        let t1_completed_at = db.todo(t1).unwrap().completed_at.unwrap();
+        let t2_completed_at = db.todo(t2).unwrap().completed_at.unwrap();
+        assert_eq!(db.completed_todo_count(), 2);
+
+        // Before bulk delete, list_completed_items includes currently-done active todos
+        let active_completed = db.list_completed_items();
+        assert_eq!(active_completed.len(), 2);
+        assert!(active_completed.iter().all(|c| !c.archived));
+
+        let before_clear = db.export_sync_snapshot();
+
+        // Delete all completed items across all categories
+        let deleted = db.delete_completed().unwrap();
+        assert_eq!(deleted, 2);
+        assert_eq!(db.completed_todo_count(), 0);
+        assert_eq!(db.list_category_todos(life).len(), 0);
+        assert_eq!(db.list_category_todos(work).len(), 1);
+        assert_eq!(db.list_category_todos(work)[0].id, t3);
+        assert_eq!(db.list_category_todos(home).len(), 1);
+
+        // Life became empty and moved to the end of category ordering
+        let cat_names: Vec<String> = db.list_categories().into_iter().map(|c| c.name).collect();
+        assert_eq!(cat_names, vec!["Work", "Home", "Life"]);
+
+        // Completed items are preserved in archive with their completion dates and categories
+        let archived = db.list_completed_items();
+        assert_eq!(archived.len(), 2);
+        assert!(archived.iter().all(|c| c.archived));
+        let milk = archived.iter().find(|c| c.title == "Buy milk").unwrap();
+        assert_eq!(milk.category_name, "Life");
+        assert_eq!(milk.category_icon, "🏠");
+        assert_eq!(milk.completed_at, t1_completed_at);
+        let report = archived.iter().find(|c| c.title == "Send report").unwrap();
+        assert_eq!(report.category_name, "Work");
+        assert_eq!(report.category_icon, "💼");
+        assert_eq!(report.completed_at, t2_completed_at);
+
+        let after_clear = db.export_sync_snapshot();
+        assert_eq!(
+            crate::sync::merge_snapshots(&after_clear, &before_clear),
+            after_clear
+        );
+
+        // Persists across reopen
+        db.close().unwrap();
+        let mut reopened = MemoryDb::open(&path).unwrap();
+        let reopened_cats: Vec<String> = reopened
+            .list_categories()
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(reopened_cats, vec!["Work", "Home", "Life"]);
+        assert_eq!(reopened.list_completed_items().len(), 2);
+
+        // Permanently deleting an archived completed item removes it and records tombstone
+        let milk_id = reopened
+            .list_completed_items()
+            .into_iter()
+            .find(|c| c.title == "Buy milk")
+            .unwrap()
+            .id;
+        reopened.delete_completed_item(milk_id).unwrap();
+        assert_eq!(reopened.list_completed_items().len(), 1);
+        let snap = reopened.export_sync_snapshot();
+        assert!(snap
+            .tombstones
+            .iter()
+            .any(|t| t.entity_type == "completed_item"));
+        reopened.close().unwrap();
+    }
+
+    #[test]
+    fn test_empty_category_moves_to_end_on_delete_and_on_open() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("todos.sqlite");
+        let mut db = MemoryDb::open(&path).unwrap();
+
+        let a = db.add_category("Alpha").unwrap();
+        let b = db.add_category("Beta").unwrap();
+        let c = db.add_category("Gamma").unwrap();
+
+        let a_todo = db.add_in_category("Only task in A", a).unwrap();
+        db.add_in_category("Task in B", b).unwrap();
+        db.add_in_category("Task in C", c).unwrap();
+
+        // Deleting the last item in Alpha moves Alpha to the end
+        db.delete(a_todo).unwrap();
+        let names: Vec<String> = db.list_categories().into_iter().map(|g| g.name).collect();
+        assert_eq!(names, vec!["Beta", "Gamma", "Alpha"]);
+
+        // Manually move empty Alpha back to position 0, then reopen DB -> should move to end on open
+        db.move_category(a, 0).unwrap();
+        let names_before: Vec<String> = db.list_categories().into_iter().map(|g| g.name).collect();
+        assert_eq!(names_before, vec!["Alpha", "Beta", "Gamma"]);
+        db.close().unwrap();
+
+        let mut reopened = MemoryDb::open(&path).unwrap();
+        let names_after: Vec<String> = reopened
+            .list_categories()
+            .into_iter()
+            .map(|g| g.name)
+            .collect();
+        assert_eq!(names_after, vec!["Beta", "Gamma", "Alpha"]);
+        reopened.close().unwrap();
+    }
+
+    #[test]
+    fn test_civil_date_formatting() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(19_782), (2024, 2, 29));
+        assert_eq!(format_date_long(2026, 12, 18), "December 18, 2026");
+        assert_eq!(format_date_short(2026, 12, 18), "Dec 18, 2026");
     }
 }

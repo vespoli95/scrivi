@@ -694,6 +694,60 @@ fn test_window_options() {
 }
 
 #[test]
+fn test_delete_completed_from_board_and_open_dated_history() {
+    let mut db = MemoryDb::open_in_memory().unwrap();
+    let home = db.add_category("Home").unwrap();
+    let work = db.add_category("Work").unwrap();
+    let dishes = db.add_in_category("Wash dishes", home).unwrap();
+    let email = db.add_in_category("Send email", work).unwrap();
+    let notes = db.add_in_category("Write notes", work).unwrap();
+    let mut snapshot = db.export_sync_snapshot();
+    for item in &mut snapshot.todos {
+        if item.title == "Wash dishes" {
+            item.done = true;
+            item.completed_at = Some(1_704_110_400_000);
+        } else if item.title == "Send email" {
+            item.done = true;
+            item.completed_at = Some(1_704_283_200_000);
+        }
+    }
+    db.apply_sync_snapshot(&snapshot).unwrap();
+
+    let mut app = ScriviApp::new(
+        db,
+        Box::new(MockPlatform {
+            state: Rc::new(RefCell::new(MockPlatformState::default())),
+        }),
+        None,
+    );
+    let mut h = TestHarness::new(450.0, 600.0);
+    pump_unpinned(&mut h, &mut app);
+
+    assert!(app.snapshot().delete_completed_enabled);
+    let delete = app.snapshot().delete_completed_rect.unwrap();
+    h.click(&mut app, delete.center());
+
+    let db = app.db().unwrap();
+    assert!(db.todo(dishes).is_none());
+    assert!(db.todo(email).is_none());
+    assert!(db.todo(notes).is_some());
+    assert_eq!(db.list_categories()[0].id, work);
+    assert!(!app.snapshot().delete_completed_enabled);
+
+    let completed = app.snapshot().completed_page_rect.unwrap();
+    h.click(&mut app, completed.center());
+    assert_eq!(app.snapshot().completed_date_headers.len(), 2);
+    assert_eq!(
+        app.snapshot().completed_item_titles,
+        ["Send email", "Wash dishes"]
+    );
+
+    let back = app.snapshot().completed_back_rect.unwrap();
+    h.click(&mut app, back.center());
+    assert!(app.snapshot().completed_page_rect.is_some());
+}
+
+#[test]
 fn test_drag_categories_and_todos() {
     let mut db = MemoryDb::open_in_memory().unwrap();
     let life_id = db.add_category("Life").unwrap();
@@ -2674,6 +2728,7 @@ fn test_cloud_sync_settings_qr_and_merge() {
         parent_sync_id: None,
         position: 1,
         high_priority: true,
+        completed_at: None,
         updated_at: i64::MAX / 4,
     });
     *stored_content.lock().unwrap() = serde_json::to_string(&remote_snap).unwrap();
